@@ -101,8 +101,7 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode == HVACMode.OFF:
-            # Отправляем ТОЛЬКО скорость 0, игнорируя остальное
-            await self._send_speed_only(0)
+            await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False)
         elif hvac_mode == HVACMode.AUTO:
             await self._send_full_command(zone_mode="auto", swing="horizontal")
         else:
@@ -130,24 +129,14 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
         await self._send_full_command(speed=self._last_speed)
 
     async def async_turn_off(self) -> None:
-        await self._send_speed_only(0)
-
-    async def _send_speed_only(self, speed: int) -> None:
-        """Отправляет только скорость (для выключения)."""
-        device = self.coordinator.devices.get(self._device_guid)
-        if not device:
-            return
-        device.speed = speed
-        try:
-            await self.hass.async_add_executor_job(device.send)
-            self.hass.async_create_task(self.coordinator.async_fast_refresh())
-        except Exception as err:
-            _LOGGER.error("Failed to send speed-only command: %s", err)
+        await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False)
 
     async def _send_full_command(
         self,
         zone_mode: str | None = None,
         speed: int | None = None,
+        speed_min: int | None = None,
+        speed_max: int | None = None,
         target_temp: float | None = None,
         heater_enabled: bool | None = None,
         swing: str | None = None,
@@ -161,6 +150,11 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
         if zone_mode is not None and zone:
             zone.mode = zone_mode
+
+        if speed_min is not None:
+            device.speed_min_set = speed_min
+        if speed_max is not None:
+            device.speed_max_set = speed_max
 
         if speed is not None:
             if zone and zone.mode == "auto" and speed > 0:

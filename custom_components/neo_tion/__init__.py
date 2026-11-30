@@ -88,18 +88,20 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
             # --- ЛОГИКА ДЛЯ ВЫКЛЮЧЕНИЯ (mode: off) ---
             if mode == "off":
-                _LOGGER.debug("Mode is OFF. Ignoring other parameters. Sending speed=0 to %s", getattr(device, "name", guid))
-                device.speed = 0
+                _LOGGER.debug("Mode is OFF. Forcing min/max speed to 0 in auto zone for %s", getattr(device, "name", guid))
+                # Зажимаем рамки авто-режима в 0, чтобы сервер Tion сам установил speed=0
+                device.speed_min_set = 0
+                device.speed_max_set = 0
+                device.heater_enabled = False
                 try:
                     await hass.async_add_executor_job(device.send)
                     hass.async_create_task(coordinator.async_fast_refresh())
                 except Exception as err:
-                    _LOGGER.error("Failed to send speed=0 command to %s: %s", guid, err)
-                continue # Игнорируем остальные параметры и переходим к следующему устройству
+                    _LOGGER.error("Failed to send off command to %s: %s", guid, err)
+                continue # Игнорируем остальные параметры
 
             # --- ЛОГИКА ДЛЯ ОСТАЛЬНЫХ РЕЖИМОВ ---
             current_zone = getattr(device, "zone", None)
-            current_mode = getattr(current_zone, "mode", "manual") if current_zone else "manual"
             
             if mode == "fan":
                 if current_zone:
@@ -116,7 +118,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                     device.speed_min_set = 0
                     device.speed_max_set = int(speed)
                     if getattr(device, "speed", 0) == 0:
-                        device.speed = 1
+                        device.speed = 1 # Даем пинок, чтобы сервер пересчитал
                 else:
                     device.speed = int(speed)
             elif mode == "fan" and getattr(device, "speed", 0) == 0:
@@ -125,11 +127,12 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             if target_temp is not None:
                 device.t_set = int(target_temp)
                 device.heater_enabled = True
-                if getattr(device, "speed", 0) == 0:
+                if getattr(device, "speed", 0) == 0 and not (current_zone and current_zone.mode == "auto"):
                     device.speed = 1
+            
             if heat is not None:
                 device.heater_enabled = heat
-                if heat and getattr(device, "speed", 0) == 0:
+                if heat and getattr(device, "speed", 0) == 0 and not (current_zone and current_zone.mode == "auto"):
                     device.speed = 1
 
             if swing is not None:
@@ -144,11 +147,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                 if hasattr(device, "swing"):
                     device.swing.mode = "horizontal"
 
-            _LOGGER.debug("Sending single command to %s: speed=%s, heater=%s, zone_mode=%s",
+            _LOGGER.debug("Sending single command to %s: speed=%s, heater=%s, zone_mode=%s, min=%s, max=%s",
                           getattr(device, "name", guid),
                           getattr(device, "speed", "?"),
                           getattr(device, "heater_enabled", "?"),
-                          getattr(getattr(device, "zone", None), "mode", "?"))
+                          getattr(getattr(device, "zone", None), "mode", "?"),
+                          getattr(device, "speed_min_set", "?"),
+                          getattr(device, "speed_max_set", "?"))
             try:
                 await hass.async_add_executor_job(device.send)
                 hass.async_create_task(coordinator.async_fast_refresh())

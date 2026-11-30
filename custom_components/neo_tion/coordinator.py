@@ -99,14 +99,14 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 
                 zone = getattr(device, "zone", None)
                 
-                # ИСПРАВЛЕНО: 0=both, 1=outdoor, 2=indoor
+                # ИСПРАВЛЕНО: 0=outdoor, 1=indoor, 2=both
                 gate = getattr(device, "gate", 0)
                 if gate == 0:
-                    swing_val = "both"
-                elif gate == 1:
                     swing_val = "outdoor"
-                else:
+                elif gate == 1:
                     swing_val = "indoor"
+                else:
+                    swing_val = "both"
 
                 data[guid] = {
                     "type": "breezer",

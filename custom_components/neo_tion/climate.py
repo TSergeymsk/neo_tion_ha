@@ -101,9 +101,9 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode == HVACMode.OFF:
-            await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False, gate=1)
+            await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False, gate=0)
         elif hvac_mode == HVACMode.AUTO:
-            await self._send_full_command(zone_mode="auto", gate=1)
+            await self._send_full_command(zone_mode="auto", gate=0)
         else:
             limit = int(getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6))
             await self._send_full_command(zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed)
@@ -116,11 +116,11 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
         await self._send_full_command(zone_mode="manual", speed_min=0, speed_max=limit, speed=speed)
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
-        target_gate = 0 # both
+        target_gate = 2 # both
         if swing_mode == "indoor":
-            target_gate = 2
-        elif swing_mode == "outdoor":
             target_gate = 1
+        elif swing_mode == "outdoor":
+            target_gate = 0
         await self._send_full_command(gate=target_gate)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
@@ -132,7 +132,7 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
         await self._send_full_command(zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed)
 
     async def async_turn_off(self) -> None:
-        await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False, gate=1)
+        await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False, gate=0)
 
     async def _send_full_command(
         self,

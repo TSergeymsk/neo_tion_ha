@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import asyncio
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
@@ -86,44 +87,66 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
             _LOGGER.debug("Applying changes to %s", getattr(device, "name", guid))
 
-            # --- ПРИМЕНЯЕМ ВСЕ ИЗМЕНЕНИЯ К ОБЪЕКТУ ---
+            # --- ОСОБАЯ ЛОГИКА ДЛЯ ВЫКЛЮЧЕНИЯ (в два шага) ---
             if mode == "off":
-                # Выключение: переводим в manual, сбрасываем скорость и отключаем обогрев
+                # Шаг 1: Принудительно переводим в manual и отправляем
                 if getattr(device, "zone", None):
                     device.zone.mode = "manual"
-                device.speed = 0
                 device.heater_enabled = False
-            else:
-                # Остальные режимы (auto / fan)
-                current_zone = getattr(device, "zone", None)
-                current_mode = getattr(current_zone, "mode", "manual") if current_zone else "manual"
-                
-                if mode == "fan":
-                    if current_zone:
-                        current_zone.mode = "manual"
-                elif mode == "auto":
-                    if current_zone:
-                        current_zone.mode = "auto"
-                
-                if target_co2 is not None and current_zone:
-                    current_zone.target_co2 = int(target_co2)
+                _LOGGER.debug("Sending step 1 (force manual) for OFF state to %s", getattr(device, "name", guid))
+                try:
+                    await hass.async_add_executor_job(device.send)
+                    await asyncio.sleep(2) # Ждем, пока облако применит смену режима
+                except Exception as err:
+                    _LOGGER.error("Failed to send step 1: %s", err)
 
-                if speed is not None:
-                    if current_zone and current_zone.mode == "auto":
-                        device.speed_min_set = 0
-                        device.speed_max_set = int(speed)
-                        if getattr(device, "speed", 0) == 0:
-                            device.speed = 1
-                    else:
-                        device.speed = int(speed)
-                elif mode == "fan" and getattr(device, "speed", 0) == 0:
+                # Шаг 2: Выключаем скорость
+                device.speed = 0
+                if hasattr(device, "swing"):
+                    device.swing.mode = "horizontal"
+                _LOGGER.debug("Sending step 2 (speed=0) for OFF state to %s", getattr(device, "name", guid))
+                try:
+                    await hass.async_add_executor_job(device.send)
+                except Exception as err:
+                    _LOGGER.error("Failed to send step 2: %s", err)
+
+                hass.async_create_task(coordinator.async_fast_refresh())
+                continue # Переходим к следующему устройству
+
+            # --- ЛОГИКА ДЛЯ ОСТАЛЬНЫХ РЕЖИМОВ (один шаг) ---
+            current_zone = getattr(device, "zone", None)
+            current_mode = getattr(current_zone, "mode", "manual") if current_zone else "manual"
+            
+            if mode == "fan":
+                if current_zone:
+                    current_zone.mode = "manual"
+            elif mode == "auto":
+                if current_zone:
+                    current_zone.mode = "auto"
+            
+            if target_co2 is not None and current_zone:
+                current_zone.target_co2 = int(target_co2)
+
+            if speed is not None:
+                if current_zone and current_zone.mode == "auto":
+                    device.speed_min_set = 0
+                    device.speed_max_set = int(speed)
+                    if getattr(device, "speed", 0) == 0:
+                        device.speed = 1
+                else:
+                    device.speed = int(speed)
+            elif mode == "fan" and getattr(device, "speed", 0) == 0:
+                device.speed = 1
+
+            if target_temp is not None:
+                device.t_set = int(target_temp)
+                device.heater_enabled = True
+                if getattr(device, "speed", 0) == 0:
                     device.speed = 1
-
-                if target_temp is not None:
-                    device.t_set = int(target_temp)
-                    device.heater_enabled = True
-                if heat is not None:
-                    device.heater_enabled = heat
+            if heat is not None:
+                device.heater_enabled = heat
+                if heat and getattr(device, "speed", 0) == 0:
+                    device.speed = 1
 
             if swing is not None:
                 target_swing = str(swing).lower()
@@ -133,12 +156,10 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                     target_swing = "horizontal"
                 if hasattr(device, "swing"):
                     device.swing.mode = target_swing
-            elif mode == "off":
-                # При выключении принудительно закрываем заслонку
+            elif mode == "auto":
                 if hasattr(device, "swing"):
                     device.swing.mode = "horizontal"
 
-            # --- ОТПРАВЛЯЕМ ОДНУ КОМАНДУ ---
             _LOGGER.debug("Sending single command to %s: speed=%s, heater=%s, zone_mode=%s",
                           getattr(device, "name", guid),
                           getattr(device, "speed", "?"),
@@ -146,7 +167,6 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                           getattr(getattr(device, "zone", None), "mode", "?"))
             try:
                 await hass.async_add_executor_job(device.send)
-                _LOGGER.debug("Command sent successfully")
                 hass.async_create_task(coordinator.async_fast_refresh())
             except Exception as err:
                 _LOGGER.error("Failed to send command to %s: %s", guid, err)

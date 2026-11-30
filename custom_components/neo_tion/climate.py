@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import asyncio
 from typing import Any
 
 from homeassistant.components.climate import (
@@ -101,12 +102,9 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode == HVACMode.OFF:
-            await self._send_full_command(
-                zone_mode="manual",
-                speed=0,
-                heater_enabled=False,
-                swing="horizontal",
-            )
+            # Двухэтапное выключение
+            await self._send_mode_and_heater_off()
+            await self._send_speed_and_swing_off()
         elif hvac_mode == HVACMode.AUTO:
             await self._send_full_command(zone_mode="auto", swing="horizontal")
         else:
@@ -134,12 +132,32 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
         await self._send_full_command(speed=self._last_speed)
 
     async def async_turn_off(self) -> None:
-        await self._send_full_command(
-            zone_mode="manual",
-            speed=0,
-            heater_enabled=False,
-            swing="horizontal",
-        )
+        await self._send_mode_and_heater_off()
+        await self._send_speed_and_swing_off()
+
+    async def _send_mode_and_heater_off(self) -> None:
+        device = self.coordinator.devices.get(self._device_guid)
+        if device:
+            if getattr(device, "zone", None):
+                device.zone.mode = "manual"
+            device.heater_enabled = False
+            try:
+                await self.hass.async_add_executor_job(device.send)
+                await asyncio.sleep(2) # Ждем смену режима
+            except Exception as err:
+                _LOGGER.error("Failed to send mode off command: %s", err)
+
+    async def _send_speed_and_swing_off(self) -> None:
+        device = self.coordinator.devices.get(self._device_guid)
+        if device:
+            device.speed = 0
+            if hasattr(device, "swing"):
+                device.swing.mode = "horizontal"
+            try:
+                await self.hass.async_add_executor_job(device.send)
+                self.hass.async_create_task(self.coordinator.async_fast_refresh())
+            except Exception as err:
+                _LOGGER.error("Failed to send speed off command: %s", err)
 
     async def _send_full_command(
         self,
@@ -149,7 +167,7 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
         heater_enabled: bool | None = None,
         swing: str | None = None,
     ) -> None:
-        """Изменяет несколько параметров и отправляет их одним запросом."""
+        """Изменяет несколько параметров и отправляет их одним запросом (кроме Off)."""
         device = self.coordinator.devices.get(self._device_guid)
         if not device:
             return

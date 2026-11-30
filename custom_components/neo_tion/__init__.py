@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import asyncio
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
@@ -87,121 +86,70 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
             _LOGGER.debug("Applying changes to %s", getattr(device, "name", guid))
 
-            # Определяем текущий режим бризера
-            current_zone = getattr(device, "zone", None)
-            current_mode = getattr(current_zone, "mode", "manual") if current_zone else "manual"
-            
-            # Целевой режим (если не передан, сохраняем текущий)
+            # --- ПРИМЕНЯЕМ ВСЕ ИЗМЕНЕНИЯ К ОБЪЕКТУ ---
             if mode == "off":
-                target_mode = "off"
-            elif mode == "fan":
-                target_mode = "manual"
-            elif mode == "auto":
-                target_mode = "auto"
+                # Выключение: переводим в manual, сбрасываем скорость и отключаем обогрев
+                if getattr(device, "zone", None):
+                    device.zone.mode = "manual"
+                device.speed = 0
+                device.heater_enabled = False
             else:
-                target_mode = current_mode
+                # Остальные режимы (auto / fan)
+                current_zone = getattr(device, "zone", None)
+                current_mode = getattr(current_zone, "mode", "manual") if current_zone else "manual"
+                
+                if mode == "fan":
+                    if current_zone:
+                        current_zone.mode = "manual"
+                elif mode == "auto":
+                    if current_zone:
+                        current_zone.mode = "auto"
+                
+                if target_co2 is not None and current_zone:
+                    current_zone.target_co2 = int(target_co2)
 
-            # --- ШАГ 1: Зона (режим и CO2) ---
-            zone_changed = False
-            
-            if mode is not None and mode != "off":
-                if current_zone and current_zone.mode != target_mode:
-                    current_zone.mode = target_mode
-                    zone_changed = True
-
-            if target_co2 is not None and current_zone:
-                current_zone.target_co2 = int(target_co2)
-                zone_changed = True
-
-            if zone_changed:
-                _LOGGER.debug("Sending zone mode command to %s", getattr(device, "name", guid))
-                try:
-                    await hass.async_add_executor_job(device.send)
-                    await asyncio.sleep(2)
-                except Exception as err:
-                    _LOGGER.error("Failed to send zone command: %s", err)
-
-            # --- ШАГ 2: Скорость ---
-            speed_changed = False
-            
-            if mode == "off":
-                if getattr(device, "speed", 0) != 0:
-                    device.speed = 0
-                    speed_changed = True
-            elif speed is not None:
-                if target_mode == "auto":
-                    # В авто-режиме меняем границы, а не текущую скорость
-                    device.speed_min_set = 0
-                    device.speed_max_set = int(speed)
-                    if getattr(device, "speed", 0) == 0:
-                        device.speed = 1
-                    speed_changed = True
-                else:
-                    # В ручном режиме меняем фиксированную скорость
-                    device.speed = int(speed)
-                    speed_changed = True
-            elif mode == "fan" and speed is None:
-                if getattr(device, "speed", 0) == 0:
+                if speed is not None:
+                    if current_zone and current_zone.mode == "auto":
+                        device.speed_min_set = 0
+                        device.speed_max_set = int(speed)
+                        if getattr(device, "speed", 0) == 0:
+                            device.speed = 1
+                    else:
+                        device.speed = int(speed)
+                elif mode == "fan" and getattr(device, "speed", 0) == 0:
                     device.speed = 1
-                    speed_changed = True
 
-            if speed_changed:
-                _LOGGER.debug("Sending speed command (%s) to %s", device.speed, getattr(device, "name", guid))
-                try:
-                    await hass.async_add_executor_job(device.send)
-                    await asyncio.sleep(2)
-                except Exception as err:
-                    _LOGGER.error("Failed to send speed command: %s", err)
+                if target_temp is not None:
+                    device.t_set = int(target_temp)
+                    device.heater_enabled = True
+                if heat is not None:
+                    device.heater_enabled = heat
 
-            # --- ШАГ 3: Жалюзи ---
-            target_swing = None
             if swing is not None:
                 target_swing = str(swing).lower()
                 if target_swing == "indoor":
                     target_swing = "vertical"
                 elif target_swing == "outdoor":
                     target_swing = "horizontal"
-            
-            # Принудительно ставим horizontal, если режим off или auto
-            if target_mode in ("off", "auto"):
-                target_swing = "horizontal"
-
-            if target_swing is not None:
-                current_swing = str(getattr(getattr(device, "swing", None), "mode", "horizontal")).lower()
-                if current_swing != target_swing and hasattr(device, "swing"):
+                if hasattr(device, "swing"):
                     device.swing.mode = target_swing
-                    _LOGGER.debug("Sending swing command (%s) to %s", target_swing, getattr(device, "name", guid))
-                    try:
-                        await hass.async_add_executor_job(device.send)
-                        await asyncio.sleep(2)
-                    except Exception as err:
-                        _LOGGER.error("Failed to send swing command: %s", err)
+            elif mode == "off":
+                # При выключении принудительно закрываем заслонку
+                if hasattr(device, "swing"):
+                    device.swing.mode = "horizontal"
 
-            # --- ШАГ 4: Обогрев и температура ---
-            heater_changed = False
-            if target_temp is not None:
-                if getattr(device, "t_set", 0) != int(target_temp) or not getattr(device, "heater_enabled", False):
-                    device.t_set = int(target_temp)
-                    device.heater_enabled = True
-                    heater_changed = True
-                    if getattr(device, "speed", 0) == 0:
-                        device.speed = 1
-
-            if heat is not None:
-                if getattr(device, "heater_enabled", False) != heat:
-                    device.heater_enabled = heat
-                    heater_changed = True
-                    if heat and getattr(device, "speed", 0) == 0:
-                        device.speed = 1
-
-            if heater_changed:
-                _LOGGER.debug("Sending heater/temp command to %s", getattr(device, "name", guid))
-                try:
-                    await hass.async_add_executor_job(device.send)
-                except Exception as err:
-                    _LOGGER.error("Failed to send heater/temp command: %s", err)
-
-            hass.async_create_task(coordinator.async_fast_refresh())
+            # --- ОТПРАВЛЯЕМ ОДНУ КОМАНДУ ---
+            _LOGGER.debug("Sending single command to %s: speed=%s, heater=%s, zone_mode=%s",
+                          getattr(device, "name", guid),
+                          getattr(device, "speed", "?"),
+                          getattr(device, "heater_enabled", "?"),
+                          getattr(getattr(device, "zone", None), "mode", "?"))
+            try:
+                await hass.async_add_executor_job(device.send)
+                _LOGGER.debug("Command sent successfully")
+                hass.async_create_task(coordinator.async_fast_refresh())
+            except Exception as err:
+                _LOGGER.error("Failed to send command to %s: %s", guid, err)
 
     hass.services.async_register(
         DOMAIN,

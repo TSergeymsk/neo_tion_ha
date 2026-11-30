@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import asyncio
 from typing import Any
 
 from homeassistant.components.climate import (
@@ -102,21 +101,22 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode == HVACMode.OFF:
-            await self._send_speed(0)
-            await self._send_swing("horizontal")
+            await self._send_full_command(
+                zone_mode="manual",
+                speed=0,
+                heater_enabled=False,
+                swing="horizontal",
+            )
         elif hvac_mode == HVACMode.AUTO:
-            await self._send_mode("auto")
-            await self._send_swing("horizontal")
+            await self._send_full_command(zone_mode="auto", swing="horizontal")
         else:
-            await self._send_mode("manual")
-            await self._send_speed(self._last_speed)
+            await self._send_full_command(zone_mode="manual", speed=self._last_speed)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         speed = int(fan_mode)
         if speed > 0:
             self._last_speed = speed
-        await self._send_mode("manual")
-        await self._send_speed(speed)
+        await self._send_full_command(zone_mode="manual", speed=speed)
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         target = swing_mode
@@ -124,55 +124,59 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
             target = "vertical"
         elif swing_mode == "outdoor":
             target = "horizontal"
-        await self._send_swing(target)
+        await self._send_full_command(swing=target)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         if (temp := kwargs.get(ATTR_TEMPERATURE)) is not None:
-            await self._send_temperature(temp)
+            await self._send_full_command(target_temp=temp, heater_enabled=True)
 
     async def async_turn_on(self) -> None:
-        await self._send_speed(self._last_speed)
+        await self._send_full_command(speed=self._last_speed)
 
     async def async_turn_off(self) -> None:
-        await self._send_speed(0)
-        await self._send_swing("horizontal")
+        await self._send_full_command(
+            zone_mode="manual",
+            speed=0,
+            heater_enabled=False,
+            swing="horizontal",
+        )
 
-    async def _send_mode(self, mode: str) -> None:
-        device = self.coordinator.devices.get(self._device_guid)
-        if device and getattr(device, "zone", None):
-            device.zone.mode = mode
-            await self.hass.async_add_executor_job(device.send)
-            await asyncio.sleep(1)
-
-    async def _send_speed(self, speed: int) -> None:
+    async def _send_full_command(
+        self,
+        zone_mode: str | None = None,
+        speed: int | None = None,
+        target_temp: float | None = None,
+        heater_enabled: bool | None = None,
+        swing: str | None = None,
+    ) -> None:
+        """Изменяет несколько параметров и отправляет их одним запросом."""
         device = self.coordinator.devices.get(self._device_guid)
         if not device:
             return
-        if speed == 0:
-            device.speed = 0
-        elif getattr(device, "zone", None) and device.zone.mode == "auto":
-            device.speed_min_set = 0
-            device.speed_max_set = speed
-            if getattr(device, "speed", 0) == 0:
-                device.speed = 1
-        else:
-            device.speed = speed
-        await self.hass.async_add_executor_job(device.send)
-        await asyncio.sleep(1)
 
-    async def _send_swing(self, swing: str) -> None:
-        device = self.coordinator.devices.get(self._device_guid)
-        if device and hasattr(device, "swing"):
+        zone = getattr(device, "zone", None)
+
+        if zone_mode is not None and zone:
+            zone.mode = zone_mode
+
+        if speed is not None:
+            if zone and zone.mode == "auto" and speed > 0:
+                device.speed_min_set = 0
+                device.speed_max_set = speed
+                if getattr(device, "speed", 0) == 0:
+                    device.speed = 1
+            else:
+                device.speed = speed
+
+        if target_temp is not None:
+            device.t_set = int(target_temp)
+        if heater_enabled is not None:
+            device.heater_enabled = heater_enabled
+        if swing is not None and hasattr(device, "swing"):
             device.swing.mode = swing
-            await self.hass.async_add_executor_job(device.send)
-            await asyncio.sleep(1)
 
-    async def _send_temperature(self, temp: float) -> None:
-        device = self.coordinator.devices.get(self._device_guid)
-        if device:
-            device.t_set = int(temp)
-            device.heater_enabled = True
-            if getattr(device, "speed", 0) == 0:
-                device.speed = 1
+        try:
             await self.hass.async_add_executor_job(device.send)
             self.hass.async_create_task(self.coordinator.async_fast_refresh())
+        except Exception as err:
+            _LOGGER.error("Failed to send full command: %s", err)

@@ -79,7 +79,6 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if guid:
                 self._devices[guid] = device
                 
-                # Возвращен отладочный вывод
                 if device.__class__.__name__ == "Breezer":
                     _LOGGER.debug("=== DEBUG BREEZER [%s] ===", getattr(device, "name", "Unknown"))
                     _LOGGER.debug("vars(device): %s", vars(device))
@@ -99,15 +98,15 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 max_speed = int(getattr(device, "speed_max_set", getattr(device, "_speed_limit", 6)))
                 
                 zone = getattr(device, "zone", None)
-                swing = getattr(device, "swing", None)
                 
-                swing_val = str(getattr(swing, "mode", "horizontal")).lower() if swing else "horizontal"
-                if swing_val in ("vertical", "indoor"):
-                    swing_val = "indoor"
-                elif swing_val in ("horizontal", "outdoor"):
+                # Читаем gate (0 - outdoor, 1 - indoor, 2 - both)
+                gate = getattr(device, "gate", 2)
+                if gate == 0:
                     swing_val = "outdoor"
-                elif swing_val == "off":
+                elif gate == 1:
                     swing_val = "indoor"
+                else:
+                    swing_val = "both"
 
                 data[guid] = {
                     "type": "breezer",

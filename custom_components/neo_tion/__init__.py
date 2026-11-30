@@ -85,40 +85,46 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                 continue
 
             _LOGGER.debug("Applying changes to %s", getattr(device, "name", guid))
+            current_zone = getattr(device, "zone", None)
+            limit = int(getattr(device, "_speed_limit", 6))
 
             # --- ЛОГИКА ДЛЯ ВЫКЛЮЧЕНИЯ (mode: off) ---
             if mode == "off":
                 _LOGGER.debug("Mode is OFF. Forcing min/max speed to 0 in auto zone for %s", getattr(device, "name", guid))
-                # Зажимаем рамки авто-режима в 0, чтобы сервер Tion сам установил speed=0
                 device.speed_min_set = 0
                 device.speed_max_set = 0
                 device.heater_enabled = False
+                device.gate = 0  # Закрываем заслонку (outdoor)
                 try:
                     await hass.async_add_executor_job(device.send)
                     hass.async_create_task(coordinator.async_fast_refresh())
                 except Exception as err:
                     _LOGGER.error("Failed to send off command to %s: %s", guid, err)
-                continue # Игнорируем остальные параметры
+                continue
 
             # --- ЛОГИКА ДЛЯ ОСТАЛЬНЫХ РЕЖИМОВ ---
-            current_zone = getattr(device, "zone", None)
-            
             if mode == "fan":
                 if current_zone:
                     current_zone.mode = "manual"
+                # ВАЖНО: Сбрасываем лимиты, чтобы сервер принял фиксированную скорость
+                device.speed_min_set = 0
+                device.speed_max_set = limit
             elif mode == "auto":
                 if current_zone:
                     current_zone.mode = "auto"
+                if speed is not None:
+                    device.speed_min_set = 0
+                    device.speed_max_set = int(speed)
             
             if target_co2 is not None and current_zone:
                 current_zone.target_co2 = int(target_co2)
 
             if speed is not None:
-                if current_zone and current_zone.mode == "auto":
+                if mode == "auto" or (current_zone and current_zone.mode == "auto"):
                     device.speed_min_set = 0
                     device.speed_max_set = int(speed)
                     if getattr(device, "speed", 0) == 0:
-                        device.speed = 1 # Даем пинок, чтобы сервер пересчитал
+                        device.speed = 1
                 else:
                     device.speed = int(speed)
             elif mode == "fan" and getattr(device, "speed", 0) == 0:
@@ -135,25 +141,26 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                 if heat and getattr(device, "speed", 0) == 0 and not (current_zone and current_zone.mode == "auto"):
                     device.speed = 1
 
+            # --- УПРАВЛЕНИЕ ЗАСЛОНКОЙ (gate) ---
             if swing is not None:
                 target_swing = str(swing).lower()
                 if target_swing == "indoor":
-                    target_swing = "vertical"
+                    device.gate = 1
                 elif target_swing == "outdoor":
-                    target_swing = "horizontal"
-                if hasattr(device, "swing"):
-                    device.swing.mode = target_swing
+                    device.gate = 0
+                else: # both
+                    device.gate = 2
             elif mode == "auto":
-                if hasattr(device, "swing"):
-                    device.swing.mode = "horizontal"
+                device.gate = 2 # В авто-режиме заслонка тоже авто
 
-            _LOGGER.debug("Sending single command to %s: speed=%s, heater=%s, zone_mode=%s, min=%s, max=%s",
+            _LOGGER.debug("Sending single command to %s: speed=%s, heater=%s, zone_mode=%s, min=%s, max=%s, gate=%s",
                           getattr(device, "name", guid),
                           getattr(device, "speed", "?"),
                           getattr(device, "heater_enabled", "?"),
                           getattr(getattr(device, "zone", None), "mode", "?"),
                           getattr(device, "speed_min_set", "?"),
-                          getattr(device, "speed_max_set", "?"))
+                          getattr(device, "speed_max_set", "?"),
+                          getattr(device, "gate", "?"))
             try:
                 await hass.async_add_executor_job(device.send)
                 hass.async_create_task(coordinator.async_fast_refresh())

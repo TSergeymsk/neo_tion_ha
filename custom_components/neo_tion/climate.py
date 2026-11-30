@@ -97,39 +97,42 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
     @property
     def swing_mode(self) -> str:
-        return self._device_data.get("swing_mode", SWING_OUTDOOR)
+        return self._device_data.get("swing_mode", SWING_BOTH)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode == HVACMode.OFF:
-            await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False)
+            await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False, gate=0)
         elif hvac_mode == HVACMode.AUTO:
-            await self._send_full_command(zone_mode="auto", swing="horizontal")
+            await self._send_full_command(zone_mode="auto", gate=2)
         else:
-            await self._send_full_command(zone_mode="manual", speed=self._last_speed)
+            limit = int(getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6))
+            await self._send_full_command(zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         speed = int(fan_mode)
         if speed > 0:
             self._last_speed = speed
-        await self._send_full_command(zone_mode="manual", speed=speed)
+        limit = int(getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6))
+        await self._send_full_command(zone_mode="manual", speed_min=0, speed_max=limit, speed=speed)
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
-        target = swing_mode
+        target_gate = 2
         if swing_mode == "indoor":
-            target = "vertical"
+            target_gate = 1
         elif swing_mode == "outdoor":
-            target = "horizontal"
-        await self._send_full_command(swing=target)
+            target_gate = 0
+        await self._send_full_command(gate=target_gate)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         if (temp := kwargs.get(ATTR_TEMPERATURE)) is not None:
             await self._send_full_command(target_temp=temp, heater_enabled=True)
 
     async def async_turn_on(self) -> None:
-        await self._send_full_command(speed=self._last_speed)
+        limit = int(getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6))
+        await self._send_full_command(zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed)
 
     async def async_turn_off(self) -> None:
-        await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False)
+        await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False, gate=0)
 
     async def _send_full_command(
         self,
@@ -139,7 +142,7 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
         speed_max: int | None = None,
         target_temp: float | None = None,
         heater_enabled: bool | None = None,
-        swing: str | None = None,
+        gate: int | None = None,
     ) -> None:
         """Изменяет несколько параметров и отправляет их одним запросом."""
         device = self.coordinator.devices.get(self._device_guid)
@@ -157,20 +160,14 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
             device.speed_max_set = speed_max
 
         if speed is not None:
-            if zone and zone.mode == "auto" and speed > 0:
-                device.speed_min_set = 0
-                device.speed_max_set = speed
-                if getattr(device, "speed", 0) == 0:
-                    device.speed = 1
-            else:
-                device.speed = speed
+            device.speed = speed
 
         if target_temp is not None:
             device.t_set = int(target_temp)
         if heater_enabled is not None:
             device.heater_enabled = heater_enabled
-        if swing is not None and hasattr(device, "swing"):
-            device.swing.mode = swing
+        if gate is not None:
+            device.gate = gate
 
         try:
             await self.hass.async_add_executor_job(device.send)

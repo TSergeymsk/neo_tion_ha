@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import asyncio
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
@@ -87,33 +86,18 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
             _LOGGER.debug("Applying changes to %s", getattr(device, "name", guid))
 
-            # --- ОСОБАЯ ЛОГИКА ДЛЯ ВЫКЛЮЧЕНИЯ (в два шага) ---
+            # --- ЛОГИКА ДЛЯ ВЫКЛЮЧЕНИЯ (mode: off) ---
             if mode == "off":
-                # Шаг 1: Принудительно переводим в manual и отправляем
-                if getattr(device, "zone", None):
-                    device.zone.mode = "manual"
-                device.heater_enabled = False
-                _LOGGER.debug("Sending step 1 (force manual) for OFF state to %s", getattr(device, "name", guid))
-                try:
-                    await hass.async_add_executor_job(device.send)
-                    await asyncio.sleep(2) # Ждем, пока облако применит смену режима
-                except Exception as err:
-                    _LOGGER.error("Failed to send step 1: %s", err)
-
-                # Шаг 2: Выключаем скорость
+                _LOGGER.debug("Mode is OFF. Ignoring other parameters. Sending speed=0 to %s", getattr(device, "name", guid))
                 device.speed = 0
-                if hasattr(device, "swing"):
-                    device.swing.mode = "horizontal"
-                _LOGGER.debug("Sending step 2 (speed=0) for OFF state to %s", getattr(device, "name", guid))
                 try:
                     await hass.async_add_executor_job(device.send)
+                    hass.async_create_task(coordinator.async_fast_refresh())
                 except Exception as err:
-                    _LOGGER.error("Failed to send step 2: %s", err)
+                    _LOGGER.error("Failed to send speed=0 command to %s: %s", guid, err)
+                continue # Игнорируем остальные параметры и переходим к следующему устройству
 
-                hass.async_create_task(coordinator.async_fast_refresh())
-                continue # Переходим к следующему устройству
-
-            # --- ЛОГИКА ДЛЯ ОСТАЛЬНЫХ РЕЖИМОВ (один шаг) ---
+            # --- ЛОГИКА ДЛЯ ОСТАЛЬНЫХ РЕЖИМОВ ---
             current_zone = getattr(device, "zone", None)
             current_mode = getattr(current_zone, "mode", "manual") if current_zone else "manual"
             

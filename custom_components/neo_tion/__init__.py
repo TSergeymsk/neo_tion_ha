@@ -94,7 +94,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                 device.speed_min_set = 0
                 device.speed_max_set = 0
                 device.heater_enabled = False
-                device.gate = 0  # Закрываем заслонку (outdoor)
+                device.gate = 1  # 1 = outdoor (горизонтально)
                 try:
                     await hass.async_add_executor_job(device.send)
                     hass.async_create_task(coordinator.async_fast_refresh())
@@ -106,7 +106,6 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             if mode == "fan":
                 if current_zone:
                     current_zone.mode = "manual"
-                # ВАЖНО: Сбрасываем лимиты, чтобы сервер принял фиксированную скорость
                 device.speed_min_set = 0
                 device.speed_max_set = limit
             elif mode == "auto":
@@ -145,13 +144,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             if swing is not None:
                 target_swing = str(swing).lower()
                 if target_swing == "indoor":
-                    device.gate = 1
-                elif target_swing == "outdoor":
-                    device.gate = 0
-                else: # both
                     device.gate = 2
+                elif target_swing == "outdoor":
+                    device.gate = 1
+                else: # both
+                    device.gate = 0
             elif mode == "auto":
-                device.gate = 2 # В авто-режиме заслонка тоже авто
+                device.gate = 1 # 1 = outdoor
 
             _LOGGER.debug("Sending single command to %s: speed=%s, heater=%s, zone_mode=%s, min=%s, max=%s, gate=%s",
                           getattr(device, "name", guid),

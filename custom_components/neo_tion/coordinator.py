@@ -125,9 +125,14 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return data
 
-    async def async_fast_refresh(self) -> None:
-        # Уменьшено с 5 до 2 секунд, чтобы не провоцировать таймауты API
-        await asyncio.sleep(2)
+    async def async_fast_refresh(self, delay: float = 2.0) -> None:
+        """Force refresh from cloud.
+
+        delay — пауза перед опросом (нужна после отправки команды, чтобы API
+        успел зафиксировать изменения). Для ручного рефреша вызывать с delay=0.
+        """
+        if delay > 0:
+            await asyncio.sleep(delay)
         try:
             data = await self.hass.async_add_executor_job(self._fetch_data_sync, True)
             self.async_set_updated_data(data)

@@ -53,3 +53,22 @@ set_breezer:
             - "indoor"
             - "outdoor"
             - "both"
+
+force_refresh:
+  name: Force Refresh
+  description: >
+    Принудительно запрашивает актуальный статус из облака Tion, минуя кэш.
+    Без entity_id обновляются все бризеры интеграции; с entity_id — только
+    указанные (координатор, к которому относится каждый бризер).
+  fields:
+    entity_id:
+      name: Entity
+      description: >
+        Целевые climate-сущности Tion. Если не указано — обновляются все
+        записи интеграции neo_tion.
+      required: false
+      selector:
+        entity:
+          domain: climate
+          integration: neo_tion
+          multiple: true

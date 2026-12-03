@@ -1,9 +1,8 @@
 """Data update coordinator for Neo Tion."""
-
 from __future__ import annotations
 
-import logging
 import asyncio
+import logging
 from datetime import timedelta
 from typing import Any
 
@@ -13,7 +12,6 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
-
 from tion import TionApi  # type: ignore
 
 from .const import (
@@ -21,6 +19,8 @@ from .const import (
     CONF_PASSWORD,
     DEFAULT_SCAN_INTERVAL_SECONDS,
     DOMAIN,
+    GATE_TO_SWING,
+    mask_secrets,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,7 +44,6 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._password: str = entry.data[CONF_PASSWORD]
         self._api: TionApi | None = None
         self._devices: dict[str, Any] = {}
-
         super().__init__(
             hass,
             _LOGGER,
@@ -61,52 +60,44 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             return await self.hass.async_add_executor_job(self._fetch_data_sync, False)
         except Exception as err:
-            raise UpdateFailed(f"Error communicating with Tion API: {err}") from err
+            raise UpdateFailed(
+                f"Error communicating with Tion API: {mask_secrets(err)}"
+            ) from err
 
     def _fetch_data_sync(self, force: bool = False) -> dict[str, Any]:
         if self._api is None:
             self._api = create_tion_api(self._email, self._password)
 
-        if force:
-            if hasattr(self._api, "_last_update"):
-                self._api._last_update = 0
+        if force and hasattr(self._api, "_last_update"):
+            self._api._last_update = 0
 
         devices = self._api.get_devices()
         self._devices = {}
-        
         for device in devices:
             guid = getattr(device, "guid", None) or getattr(device, "device_guid", None)
             if guid:
                 self._devices[guid] = device
-                
-                if device.__class__.__name__ == "Breezer":
-                    _LOGGER.debug("=== DEBUG BREEZER [%s] ===", getattr(device, "name", "Unknown"))
-                    _LOGGER.debug("vars(device): %s", vars(device))
+
+            if device.__class__.__name__ == "Breezer":
+                _LOGGER.debug("=== DEBUG BREEZER [%s] ===", getattr(device, "name", "Unknown"))
+                _LOGGER.debug("vars(device): %s", mask_secrets(vars(device)))
 
         data: dict[str, Any] = {}
         for guid, device in self._devices.items():
             cls_name = device.__class__.__name__
-
             if cls_name == "Breezer":
                 in_temp = getattr(device, "_t_in", None)
                 out_temp = getattr(device, "_t_out", None)
                 heater_temp = getattr(device, "t_set", None)
                 heater_enabled = getattr(device, "heater_enabled", False)
-
                 speed = int(getattr(device, "speed", 0))
                 min_speed = int(getattr(device, "speed_min_set", 0))
                 max_speed = int(getattr(device, "speed_max_set", getattr(device, "_speed_limit", 6)))
-                
                 zone = getattr(device, "zone", None)
-                
-                # ИСПРАВЛЕНО: 0=indoor, 1=both, 2=outdoor
+
+                # 0=indoor, 1=both, 2=outdoor
                 gate = getattr(device, "gate", 0)
-                if gate == 0:
-                    swing_val = "indoor"
-                elif gate == 1:
-                    swing_val = "both"
-                else:
-                    swing_val = "outdoor"
+                swing_val = GATE_TO_SWING.get(gate, "indoor")
 
                 data[guid] = {
                     "type": "breezer",
@@ -131,12 +122,14 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "temperature": getattr(device, "temperature", None),
                     "humidity": getattr(device, "humidity", None),
                 }
+
         return data
 
     async def async_fast_refresh(self) -> None:
-        await asyncio.sleep(5)
+        # Уменьшено с 5 до 2 секунд, чтобы не провоцировать таймауты API
+        await asyncio.sleep(2)
         try:
             data = await self.hass.async_add_executor_job(self._fetch_data_sync, True)
             self.async_set_updated_data(data)
         except Exception as err:
-            _LOGGER.error("Force refresh failed: %s", err)
+            _LOGGER.error("Force refresh failed: %s", mask_secrets(err))

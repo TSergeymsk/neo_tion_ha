@@ -1,16 +1,15 @@
 """The Neo Tion integration."""
-
 from __future__ import annotations
 
 import logging
-import voluptuous as vol
 
+import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 
-from .const import PLATFORMS, DOMAIN
+from .const import DOMAIN, PLATFORMS, SWING_TO_GATE, mask_secrets
 from .coordinator import TionDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -23,8 +22,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: NeoTionConfigEntry) -> b
     try:
         await coordinator.async_config_entry_first_refresh()
     except ConfigEntryNotReady as err:
-        raise ConfigEntryNotReady(f"Unable to connect to Tion cloud: {err}") from err
-
+        raise ConfigEntryNotReady(
+            f"Unable to connect to Tion cloud: {mask_secrets(err)}"
+        ) from err
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
@@ -36,11 +36,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: NeoTionConfigEntry) -> 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register custom services (Actions)."""
-    
+
     async def handle_set_breezer(call: ServiceCall) -> None:
         """Handle the set_breezer action."""
-        _LOGGER.debug("Action set_breezer called with data: %s", call.data)
-        
+        _LOGGER.debug("Action set_breezer called with data: %s", mask_secrets(call.data))
+
         entity_ids = call.data.get("entity_id", [])
         if isinstance(entity_ids, str):
             entity_ids = [entity_ids]
@@ -66,15 +66,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             if not entity or not hasattr(entity, "_device_guid"):
                 _LOGGER.warning("Entity %s is not a Tion breezer", entity_id)
                 continue
-            
+
             guid = entity._device_guid
             coordinator = None
-            
             for entry in hass.config_entries.async_entries(DOMAIN):
                 if guid in entry.runtime_data.devices:
                     coordinator = entry.runtime_data
                     break
-            
             if not coordinator:
                 _LOGGER.error("Coordinator not found for device %s", guid)
                 continue
@@ -88,13 +86,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             current_zone = getattr(device, "zone", None)
             limit = int(getattr(device, "_speed_limit", 6))
 
-            # --- ЛОГИКА ДЛЯ ВЫКЛЮЧЕНИЯ (mode: off) ---
+            # --- Выключение ---
             if mode == "off":
-                _LOGGER.debug("Mode is OFF. Forcing min/max speed to 0 in auto zone for %s", getattr(device, "name", guid))
+                _LOGGER.debug("Mode is OFF for %s", getattr(device, "name", guid))
                 device.speed_min_set = 0
                 device.speed_max_set = 0
                 device.heater_enabled = False
-                device.gate = 0  # 0 = outdoor
+                device.gate = 0  # 0 = indoor
                 try:
                     await hass.async_add_executor_job(device.send)
                     hass.async_create_task(coordinator.async_fast_refresh())
@@ -102,65 +100,82 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                     _LOGGER.error("Failed to send off command to %s: %s", guid, err)
                 continue
 
-            # --- ЛОГИКА ДЛЯ ОСТАЛЬНЫХ РЕЖИМОВ ---
-            if mode == "fan":
+            # --- Приоритет speed: всегда manual ---
+            effective_mode = mode
+            if speed is not None:
+                effective_mode = "manual"
+
+            # --- Приоритет swing: всегда manual ---
+            if swing is not None:
+                effective_mode = "manual"
+
+            # --- Приоритет heat: всегда manual ---
+            if heat is not None:
+                effective_mode = "manual"
+
+            # --- Режимы ---
+            if effective_mode in ("fan", "manual"):
                 if current_zone:
                     current_zone.mode = "manual"
-                # ВАЖНО: Сбрасываем лимиты, чтобы сервер принял фиксированную скорость
                 device.speed_min_set = 0
                 device.speed_max_set = limit
-            elif mode == "auto":
+            elif effective_mode == "auto":
                 if current_zone:
                     current_zone.mode = "auto"
                 if speed is not None:
                     device.speed_min_set = 0
                     device.speed_max_set = int(speed)
-            
-            if target_co2 is not None and current_zone:
-                current_zone.target_co2 = int(target_co2)
+            elif effective_mode == "manual":
+                if current_zone:
+                    current_zone.mode = "manual"
 
+            # --- Скорость ---
             if speed is not None:
-                if mode == "auto" or (current_zone and current_zone.mode == "auto"):
+                if effective_mode == "manual":
+                    # Пользователь явно задал скорость -> фиксируем её
+                    device.speed_min_set = int(speed)
+                    device.speed_max_set = int(speed)
+                    device.speed = int(speed)
+                else:
+                    # auto: speed = верхняя граница
                     device.speed_min_set = 0
                     device.speed_max_set = int(speed)
                     if getattr(device, "speed", 0) == 0:
                         device.speed = 1
-                else:
-                    device.speed = int(speed)
-            elif mode == "fan" and getattr(device, "speed", 0) == 0:
+            elif effective_mode in ("fan", "manual") and getattr(device, "speed", 0) == 0:
                 device.speed = 1
 
+            # --- Целевая температура ---
             if target_temp is not None:
                 device.t_set = int(target_temp)
                 device.heater_enabled = True
                 if getattr(device, "speed", 0) == 0 and not (current_zone and current_zone.mode == "auto"):
                     device.speed = 1
-            
+
+            # --- Нагреватель ---
             if heat is not None:
                 device.heater_enabled = heat
                 if heat and getattr(device, "speed", 0) == 0 and not (current_zone and current_zone.mode == "auto"):
                     device.speed = 1
 
-            # --- УПРАВЛЕНИЕ ЗАСЛОНКОЙ (gate) ---
+            # --- Заслонка ---
             if swing is not None:
                 target_swing = str(swing).lower()
-                if target_swing == "both":
-                    device.gate = 1
-                elif target_swing == "indoor":
-                    device.gate = 0
-                else: # outdoor
-                    device.gate = 2
-            elif mode == "auto":
-                device.gate = 1 # 0 = outdoor
+                device.gate = SWING_TO_GATE.get(target_swing, 2)
+            elif effective_mode == "auto":
+                device.gate = 1  # both
 
-            _LOGGER.debug("Sending single command to %s: speed=%s, heater=%s, zone_mode=%s, min=%s, max=%s, gate=%s",
-                          getattr(device, "name", guid),
-                          getattr(device, "speed", "?"),
-                          getattr(device, "heater_enabled", "?"),
-                          getattr(getattr(device, "zone", None), "mode", "?"),
-                          getattr(device, "speed_min_set", "?"),
-                          getattr(device, "speed_max_set", "?"),
-                          getattr(device, "gate", "?"))
+            _LOGGER.debug(
+                "Sending single command to %s: speed=%s, heater=%s, zone_mode=%s, min=%s, max=%s, gate=%s",
+                getattr(device, "name", guid),
+                getattr(device, "speed", "?"),
+                getattr(device, "heater_enabled", "?"),
+                getattr(getattr(device, "zone", None), "mode", "?"),
+                getattr(device, "speed_min_set", "?"),
+                getattr(device, "speed_max_set", "?"),
+                getattr(device, "gate", "?"),
+            )
+
             try:
                 await hass.async_add_executor_job(device.send)
                 hass.async_create_task(coordinator.async_fast_refresh())
@@ -173,7 +188,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         handle_set_breezer,
         schema=vol.Schema({
             vol.Required("entity_id"): cv.entity_ids,
-            vol.Optional("mode"): vol.In(["off", "fan", "auto"]),
+            vol.Optional("mode"): vol.In(["off", "fan", "manual", "auto"]),
             vol.Optional("targetco2"): vol.Coerce(int),
             vol.Optional("speed"): vol.All(vol.Coerce(int), vol.Range(min=1, max=6)),
             vol.Optional("targettemp"): vol.All(vol.Coerce(int), vol.Range(min=10, max=30)),
@@ -181,5 +196,4 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             vol.Optional("swing"): vol.In(["both", "indoor", "outdoor"]),
         }),
     )
-
     return True

@@ -1,5 +1,4 @@
 """Climate platform for Neo Tion breezers."""
-
 from __future__ import annotations
 
 import logging
@@ -8,13 +7,14 @@ from typing import Any
 from homeassistant.components.climate import (
     ClimateEntity,
     ClimateEntityFeature,
-    HVACMode,
     HVACAction,
+    HVACMode,
 )
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .const import SWING_TO_GATE
 from .coordinator import TionDataUpdateCoordinator
 from .entity import TionEntity
 
@@ -25,6 +25,7 @@ SWING_INDOOR = "indoor"
 SWING_OUTDOOR = "outdoor"
 SWING_BOTH = "both"
 
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: Any,
@@ -32,11 +33,9 @@ async def async_setup_entry(
 ) -> None:
     coordinator: TionDataUpdateCoordinator = entry.runtime_data
     entities: list[TionBreezerClimate] = []
-
     for guid, data in coordinator.data.items():
         if data.get("type") == "breezer":
             entities.append(TionBreezerClimate(coordinator, guid, data["name"]))
-
     async_add_entities(entities)
 
 
@@ -58,7 +57,12 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
         | ClimateEntityFeature.TURN_OFF
     )
 
-    def __init__(self, coordinator: TionDataUpdateCoordinator, guid: str, name: str) -> None:
+    def __init__(
+        self,
+        coordinator: TionDataUpdateCoordinator,
+        guid: str,
+        name: str,
+    ) -> None:
         super().__init__(coordinator, guid, name, "breezer")
         self._attr_unique_id = f"{guid}_climate"
         self._attr_name = None
@@ -101,38 +105,51 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode == HVACMode.OFF:
-            await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False, gate=0)
+            await self._send_full_command(
+                speed_min=0, speed_max=0, heater_enabled=False, gate=0
+            )
         elif hvac_mode == HVACMode.AUTO:
             await self._send_full_command(zone_mode="auto", gate=0)
         else:
-            limit = int(getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6))
-            await self._send_full_command(zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed)
+            limit = int(
+                getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6)
+            )
+            await self._send_full_command(
+                zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed
+            )
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         speed = int(fan_mode)
         if speed > 0:
             self._last_speed = speed
-        limit = int(getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6))
-        await self._send_full_command(zone_mode="manual", speed_min=0, speed_max=limit, speed=speed)
+        limit = int(
+            getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6)
+        )
+        await self._send_full_command(
+            zone_mode="manual", speed_min=0, speed_max=limit, speed=speed
+        )
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
-        target_gate = 2 # outdoor
-        if swing_mode == "both":
-            target_gate = 1
-        elif swing_mode == "indoor":
-            target_gate = 0
-        await self._send_full_command(gate=target_gate)
+        gate = SWING_TO_GATE.get(swing_mode, 2)
+        # gate игнорируется API в auto -> принудительно manual
+        await self._send_full_command(zone_mode="manual", gate=gate)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         if (temp := kwargs.get(ATTR_TEMPERATURE)) is not None:
             await self._send_full_command(target_temp=temp, heater_enabled=True)
 
     async def async_turn_on(self) -> None:
-        limit = int(getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6))
-        await self._send_full_command(zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed)
+        limit = int(
+            getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6)
+        )
+        await self._send_full_command(
+            zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed
+        )
 
     async def async_turn_off(self) -> None:
-        await self._send_full_command(speed_min=0, speed_max=0, heater_enabled=False, gate=0)
+        await self._send_full_command(
+            speed_min=0, speed_max=0, heater_enabled=False, gate=0
+        )
 
     async def _send_full_command(
         self,
@@ -151,17 +168,18 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
         zone = getattr(device, "zone", None)
 
+        # Если меняется скорость или заслонка — принудительно manual
+        if (speed is not None or gate is not None) and zone_mode is None:
+            zone_mode = "manual"
+
         if zone_mode is not None and zone:
             zone.mode = zone_mode
-
         if speed_min is not None:
             device.speed_min_set = speed_min
         if speed_max is not None:
             device.speed_max_set = speed_max
-
         if speed is not None:
             device.speed = speed
-
         if target_temp is not None:
             device.t_set = int(target_temp)
         if heater_enabled is not None:

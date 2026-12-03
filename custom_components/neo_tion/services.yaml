@@ -8,12 +8,13 @@ set_breezer:
   fields:
     mode:
       name: Mode
-      description: "off - выключен, fan - заданная скорость, auto - автоматическая"
+      description: "off - выключен, fan/manual - заданная скорость, auto - автоматическая"
       selector:
         select:
           options:
             - "off"
             - "fan"
+            - "manual"
             - "auto"
     targetco2:
       name: Target CO2
@@ -25,7 +26,7 @@ set_breezer:
           unit_of_measurement: "ppm"
     speed:
       name: Speed
-      description: "1-6. If mode is auto, this sets the max speed (min is 0)."
+      description: "1-6. В manual задаёт фиксированную скорость. В auto — верхнюю границу (min=0)."
       selector:
         number:
           min: 1
@@ -40,12 +41,12 @@ set_breezer:
           unit_of_measurement: "°C"
     heat:
       name: Heater
-      description: Turn heater on/off.
+      description: Turn heater on/off. Forces manual mode.
       selector:
         boolean:
     swing:
       name: Swing
-      description: Louver position.
+      description: Louver position. Forces manual mode.
       selector:
         select:
           options:

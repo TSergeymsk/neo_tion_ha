@@ -116,10 +116,10 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
         await self._send_full_command(zone_mode="manual", speed_min=0, speed_max=limit, speed=speed)
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
-        target_gate = 2 # indoor
-        if swing_mode == "outdoor":
+        target_gate = 2 # outdoor
+        if swing_mode == "both":
             target_gate = 1
-        elif swing_mode == "both":
+        elif swing_mode == "indoor":
             target_gate = 0
         await self._send_full_command(gate=target_gate)
 

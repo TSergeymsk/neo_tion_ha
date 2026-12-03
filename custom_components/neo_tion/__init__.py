@@ -58,9 +58,10 @@ def _reset_device_from_cloud(device, cloud: dict) -> None:
     Сервис изменяет живой объект device; coordinator.devices подменяется
     целиком только при refresh. Без сброса параметры предыдущей команды
     (gate, speed_min/max, t_set, heater) «протекают» в следующую команду.
+    is_on у Breezer — read-only property, backing-поле: _is_on.
     """
     try:
-        device.is_on = bool(cloud.get("is_on", getattr(device, "is_on", True)))
+        device._is_on = bool(cloud.get("is_on", getattr(device, "_is_on", True)))
         device.speed = int(cloud.get("speed", getattr(device, "speed", 1)) or 1)
         device.speed_min_set = int(cloud.get("min_speed", getattr(device, "speed_min_set", 0)))
         device.speed_max_set = int(cloud.get("max_speed", getattr(device, "speed_max_set", 6)))
@@ -112,14 +113,14 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
 
         _LOGGER.debug("Applying changes to %s", getattr(device, "name", guid))
 
-        # Каждая команда стартует с последнего облачного состояния (см. #2).
+        # Каждая команда стартует с последнего облачного состояния.
         _reset_device_from_cloud(device, coordinator.data.get(guid, {}))
         current_zone = getattr(device, "zone", None)
         limit = int(getattr(device, "_speed_limit", 6))
 
         if mode == "off":
             _LOGGER.debug("Mode is OFF for %s", getattr(device, "name", guid))
-            device.is_on = False
+            device._is_on = False
             device.speed = 0
             device.speed_min_set = 0
             device.speed_max_set = 0

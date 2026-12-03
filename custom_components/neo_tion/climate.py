@@ -181,7 +181,7 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
             zone_mode = "manual"
 
         if power is not None:
-            device.is_on = power
+            device._is_on = power
         if zone_mode is not None and zone:
             zone.mode = zone_mode
         if speed_min is not None:

@@ -1,5 +1,4 @@
 """Sensor platform for Neo Tion MagicAir and Breezers."""
-
 from __future__ import annotations
 
 from typing import Any
@@ -11,9 +10,9 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import (
     PERCENTAGE,
+    UnitOfRatio,
     UnitOfTemperature,
 )
-from homeassistant.util.unit_conversion import UnitOfRatio
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -40,7 +39,7 @@ async def async_setup_entry(
                 TionSensor(coordinator, guid, name, device_type, "temperature", "Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
                 TionSensor(coordinator, guid, name, device_type, "humidity", "Humidity", PERCENTAGE, SensorDeviceClass.HUMIDITY),
             ])
-            
+
         elif device_type == "breezer":
             entities.extend([
                 TionSensor(coordinator, guid, name, device_type, "current_temperature", "Temperature In", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
@@ -78,7 +77,7 @@ class TionSensor(TionEntity, SensorEntity):
         self._attr_name = name_suffix
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = device_class
-        
+
         if unit:
             self._attr_state_class = SensorStateClass.MEASUREMENT
 

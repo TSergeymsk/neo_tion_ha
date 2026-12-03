@@ -58,17 +58,20 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
-            return await self.hass.async_add_executor_job(self._fetch_data_sync, False)
+            return await self.hass.async_add_executor_job(self._fetch_data_sync, True)
         except Exception as err:
             raise UpdateFailed(
                 f"Error communicating with Tion API: {mask_secrets(err)}"
             ) from err
 
     def _fetch_data_sync(self, force: bool = False) -> dict[str, Any]:
+        # Всегда читать свежие данные из облака: при force=False периодический
+        # опрос отдавал кэш библиотеки tion (`_last_update`), и изменения,
+        # отправленные командами, появлялись в состояниях только через ~60 с.
         if self._api is None:
             self._api = create_tion_api(self._email, self._password)
 
-        if force and hasattr(self._api, "_last_update"):
+        if hasattr(self._api, "_last_update"):
             self._api._last_update = 0
 
         devices = self._api.get_devices()
@@ -125,11 +128,12 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return data
 
-    async def async_fast_refresh(self, delay: float = 2.0) -> None:
+    async def async_fast_refresh(self, delay: float = 5.0) -> None:
         """Force refresh from cloud.
 
         delay — пауза перед опросом (нужна после отправки команды, чтобы API
-        успел зафиксировать изменения). Для ручного рефреша вызывать с delay=0.
+        успел зафиксировать изменения; облаку Tion 2 с не хватает, поэтому
+        по умолчанию 5 с). Для ручного рефреша вызывать с delay=0.
         """
         if delay > 0:
             await asyncio.sleep(delay)

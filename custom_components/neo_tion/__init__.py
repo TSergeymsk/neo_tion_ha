@@ -52,6 +52,28 @@ def _find_coordinator(hass: HomeAssistant, guid: str) -> TionDataUpdateCoordinat
     return None
 
 
+def _reset_device_from_cloud(device, cloud: dict) -> None:
+    """Сбросить мутировавшие локальные атрибуты к последнему облачному снимку.
+
+    Сервис изменяет живой объект device; coordinator.devices подменяется
+    целиком только при refresh. Без сброса параметры предыдущей команды
+    (gate, speed_min/max, t_set, heater) «протекают» в следующую команду.
+    """
+    try:
+        device.is_on = bool(cloud.get("is_on", getattr(device, "is_on", True)))
+        device.speed = int(cloud.get("speed", getattr(device, "speed", 1)) or 1)
+        device.speed_min_set = int(cloud.get("min_speed", getattr(device, "speed_min_set", 0)))
+        device.speed_max_set = int(cloud.get("max_speed", getattr(device, "speed_max_set", 6)))
+        device.gate = SWING_TO_GATE.get(cloud.get("swing_mode"), getattr(device, "gate", 2))
+        device.heater_enabled = bool(cloud.get("heater_enabled", getattr(device, "heater_enabled", False)))
+        device.t_set = int(cloud.get("target_temperature", getattr(device, "t_set", 21)) or 21)
+        zone = getattr(device, "zone", None)
+        if zone is not None:
+            zone.mode = cloud.get("zone_mode", getattr(zone, "mode", "manual"))
+    except Exception as err:
+        _LOGGER.debug("Failed to reset device state from cloud snapshot: %s", mask_secrets(err))
+
+
 async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
     """Handle the set_breezer action."""
     _LOGGER.debug("Action set_breezer called with data: %s", mask_secrets(call.data))
@@ -89,11 +111,16 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
             continue
 
         _LOGGER.debug("Applying changes to %s", getattr(device, "name", guid))
+
+        # Каждая команда стартует с последнего облачного состояния (см. #2).
+        _reset_device_from_cloud(device, coordinator.data.get(guid, {}))
         current_zone = getattr(device, "zone", None)
         limit = int(getattr(device, "_speed_limit", 6))
 
         if mode == "off":
             _LOGGER.debug("Mode is OFF for %s", getattr(device, "name", guid))
+            device.is_on = False
+            device.speed = 0
             device.speed_min_set = 0
             device.speed_max_set = 0
             device.heater_enabled = False
@@ -140,7 +167,8 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
 
         if target_temp is not None:
             device.t_set = int(target_temp)
-            device.heater_enabled = True
+            if heat is None:
+                device.heater_enabled = True
             if getattr(device, "speed", 0) == 0 and not (current_zone and current_zone.mode == "auto"):
                 device.speed = 1
 
@@ -153,6 +181,9 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
             device.gate = SWING_TO_GATE.get(str(swing).lower(), 2)
         elif effective_mode == "auto":
             device.gate = 1  # both
+
+        if target_co2 is not None and current_zone is not None:
+            current_zone.target_co2 = int(target_co2)
 
         _LOGGER.debug(
             "Sending single command to %s: speed=%s, heater=%s, zone_mode=%s, min=%s, max=%s, gate=%s",

@@ -144,14 +144,14 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             # --- УПРАВЛЕНИЕ ЗАСЛОНКОЙ (gate) ---
             if swing is not None:
                 target_swing = str(swing).lower()
-                if target_swing == "indoor":
+                if target_swing == "outdoor":
                     device.gate = 1
-                elif target_swing == "outdoor":
+                elif target_swing == "both":
                     device.gate = 0
-                else: # both
+                else: # indoor
                     device.gate = 2
             elif mode == "auto":
-                device.gate = 0 # 0 = outdoor
+                device.gate = 1 # 0 = outdoor
 
             _LOGGER.debug("Sending single command to %s: speed=%s, heater=%s, zone_mode=%s, min=%s, max=%s, gate=%s",
                           getattr(device, "name", guid),
@@ -178,7 +178,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             vol.Optional("speed"): vol.All(vol.Coerce(int), vol.Range(min=1, max=6)),
             vol.Optional("targettemp"): vol.All(vol.Coerce(int), vol.Range(min=10, max=30)),
             vol.Optional("heat"): cv.boolean,
-            vol.Optional("swing"): vol.In(["indoor", "outdoor", "both"]),
+            vol.Optional("swing"): vol.In(["outdoor", "both", "indoor"]),
         }),
     )
 

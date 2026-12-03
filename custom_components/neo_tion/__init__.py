@@ -57,8 +57,8 @@ def _reset_device_from_cloud(device, cloud: dict) -> None:
 
     Сервис изменяет живой объект device; coordinator.devices подменяется
     целиком только при refresh. Без сброса параметры предыдущей команды
-    (gate, speed_min/max, t_set, heater) «протекают» в следующую команду.
-    is_on у Breezer — read-only property, backing-поле: _is_on.
+    (gate, speed_min/max, t_set, heater) «протекают» в следующую.
+    is_on у Breezer — read-only property, backing-поле называется _is_on.
     """
     try:
         device._is_on = bool(cloud.get("is_on", getattr(device, "_is_on", True)))
@@ -133,6 +133,9 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
                 _LOGGER.error("Failed to send off command to %s: %s", guid, mask_secrets(err))
             continue
 
+        # Любая не-off команда подразумевает включённое устройство.
+        device._is_on = True
+
         effective_mode = mode
         if speed is not None:
             effective_mode = "manual"
@@ -168,8 +171,7 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
 
         if target_temp is not None:
             device.t_set = int(target_temp)
-            if heat is None:
-                device.heater_enabled = True
+            # temp сама по себе не управляет нагревателем — только heat
             if getattr(device, "speed", 0) == 0 and not (current_zone and current_zone.mode == "auto"):
                 device.speed = 1
 
@@ -250,7 +252,6 @@ async def _handle_force_refresh(hass: HomeAssistant, call: ServiceCall) -> None:
             _LOGGER.error("Coordinator not found for device %s", guid)
             continue
 
-        # Один и тот же координатор мог уже обновляться для другого entity_id
         if id(coordinator) in refreshed_coordinators:
             continue
         refreshed_coordinators.add(id(coordinator))

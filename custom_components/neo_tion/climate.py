@@ -48,7 +48,9 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
     _attr_max_temp = 30
     _attr_fan_modes = FAN_MODES
     _attr_swing_modes = [SWING_INDOOR, SWING_OUTDOOR, SWING_BOTH]
-    _attr_hvac_modes = [HVACMode.OFF, HVACMode.FAN_ONLY, HVACMode.AUTO]
+    # mode (auto/fan/manual) управляет только скоростью, а не HVAC-режимом.
+    # HVAC-режим для бризера — off или fan_only (подогрев отражается в hvac_action).
+    _attr_hvac_modes = [HVACMode.OFF, HVACMode.FAN_ONLY]
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
         | ClimateEntityFeature.FAN_MODE
@@ -80,8 +82,8 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
     def hvac_mode(self) -> HVACMode:
         if not self._device_data.get("is_on"):
             return HVACMode.OFF
-        if self._device_data.get("zone_mode") == "auto":
-            return HVACMode.AUTO
+        # Режим zone_mode="auto" относится к автоуправлению скоростью,
+        # а не к HVAC-режиму. Устройство всегда в fan_only, пока включено.
         return HVACMode.FAN_ONLY
 
     @property
@@ -94,12 +96,16 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
     @property
     def fan_mode(self) -> str | None:
-        # Облачный speed обновляется с задержкой (в логе при min=max=1 облако
-        # ещё отдавало speed=4.0), поэтому при фиксированной скорости берём
-        # её из min_speed == max_speed.
+        # При фиксированной скорости (min_speed == max_speed) берём её из min/max,
+        # т.к. облачный speed обновляется с задержкой.
         min_speed = self._device_data.get("min_speed")
         max_speed = self._device_data.get("max_speed")
-        if min_speed is not None and max_speed is not None and min_speed == max_speed and min_speed > 0:
+        if (
+            min_speed is not None
+            and max_speed is not None
+            and min_speed == max_speed
+            and min_speed > 0
+        ):
             return str(int(min_speed))
         speed = self._device_data.get("speed")
         if speed is None or speed == 0:
@@ -116,24 +122,17 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
         if hvac_mode == HVACMode.OFF:
             await self._send_full_command(
-                power=False, speed_min=0, speed_max=0, heater_enabled=False, gate=0
+                power=False,
+                speed_min=0,
+                speed_max=0,
+                heater_enabled=False,
+                gate=0,
             )
             return
 
-        if hvac_mode == HVACMode.AUTO:
-            # auto живёт на зоне: best-effort push зоны. Объект зоны НЕ пишем
-            # (общий, отравлял state). payload устройства — manual.
-            if zone is not None:
-                try:
-                    await self.hass.async_add_executor_job(
-                        _push_zone_mode, self.coordinator, device, zone, "auto"
-                    )
-                except Exception as err:
-                    _LOGGER.debug("zone-mode push (auto) failed: %s", err)
-            await self._send_full_command(zone_mode="manual", gate=0)
-            return
-
-        # FAN_ONLY: payload manual; зону локально не пишем; push best-effort.
+        # HVACMode.FAN_ONLY: включаем устройство в manual-режиме зоны,
+        # фиксированная скорость _last_speed. Автоуправление скоростью
+        # (mode=auto) задаётся отдельно через сервис set_breezer.
         if zone is not None:
             try:
                 await self.hass.async_add_executor_job(
@@ -141,26 +140,36 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
                 )
             except Exception as err:
                 _LOGGER.debug("zone-mode push (manual) failed: %s", err)
-        limit = int(getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6))
+
+        limit = int(
+            getattr(
+                self.coordinator.devices.get(self._device_guid), "_speed_limit", 6
+            )
+        )
         await self._send_full_command(
-            power=True, zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed
+            power=True,
+            zone_mode="manual",
+            speed_min=self._last_speed,
+            speed_max=self._last_speed,
+            speed=self._last_speed,
         )
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         speed = int(fan_mode)
         if speed > 0:
             self._last_speed = speed
-        limit = int(
-            getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6)
-        )
+        # Фиксированная скорость: min=max=speed (режим fan/manual).
         await self._send_full_command(
-            power=True, zone_mode="manual", speed_min=0, speed_max=limit, speed=speed
+            power=True,
+            zone_mode="manual",
+            speed_min=speed,
+            speed_max=speed,
+            speed=speed,
         )
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         gate = SWING_TO_GATE.get(swing_mode, 2)
         # gate игнорируется API в auto -> принудительно manual в payload.
-        # Объект зоны локально не пишем; push best-effort.
         device = self.coordinator.devices.get(self._device_guid)
         zone = getattr(device, "zone", None) if device else None
         if zone is not None:
@@ -178,15 +187,25 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
     async def async_turn_on(self) -> None:
         limit = int(
-            getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6)
+            getattr(
+                self.coordinator.devices.get(self._device_guid), "_speed_limit", 6
+            )
         )
         await self._send_full_command(
-            power=True, zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed
+            power=True,
+            zone_mode="manual",
+            speed_min=self._last_speed,
+            speed_max=self._last_speed,
+            speed=self._last_speed,
         )
 
     async def async_turn_off(self) -> None:
         await self._send_full_command(
-            power=False, speed_min=0, speed_max=0, heater_enabled=False, gate=0
+            power=False,
+            speed_min=0,
+            speed_max=0,
+            heater_enabled=False,
+            gate=0,
         )
 
     async def _send_full_command(
@@ -207,14 +226,12 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
         zone = getattr(device, "zone", None)
 
-        # Если меняется скорость или заслонка — принудительно manual в payload.
         if (speed is not None or gate is not None) and zone_mode is None:
             zone_mode = "manual"
 
         if power is not None:
             device._is_on = power
-        # zone_mode: значение уходит только в payload (zone_mode param больше
-        # не пишет zone.mode — общий объект отравлял state; см. __init__.py).
+
         if speed_min is not None:
             device.speed_min_set = speed_min
         if speed_max is not None:

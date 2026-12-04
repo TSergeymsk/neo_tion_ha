@@ -8,62 +8,82 @@ set_breezer:
   fields:
     mode:
       name: Mode
-      description: "off|fan|manual = устройство (зона manual). auto = зона whole house: best-effort push зоны, вызова в этой версии tion нет (state fan_only); auto НЕ уезжает в payload устройства (ломает применение device-параметров). auto+swing -> swing игнорируется; auto+speed -> верхняя граница (min=0)."
+      description: >-
+        off|fan|manual = устройство (зона manual).
+        auto = автоуправление скоростью по CO2 (minspeed=0, maxspeed задаётся
+        через speed); работает только при swing/gate=outdoor.
+        auto НЕ уезжает в payload устройства (ломает применение device-параметров).
+        auto+swing -> swing игнорируется; auto+speed -> верхняя граница (min=0).
       selector:
-        type: select
-        options:
-          - "off"
-          - "fan"
-          - "manual"
-          - "auto"
+        select:
+          options:
+            - "off"
+            - "fan"
+            - "manual"
+            - "auto"
     targetco2:
       name: Target CO2
-      description: "Цель CO2 зоны (setpoint auto). Локально + best-effort push зоны (zone.set_target_co2 / api.set_zone_target_co2); без вызова в библиотеке значение локальное (WARNING в журнале)."
+      description: >-
+        Цель CO2 зоны (setpoint auto). Локально + best-effort push зоны
+        (zone.set_target_co2 / api.set_zone_target_co2); без вызова в библиотеке
+        значение локальное (WARNING в журнале).
       selector:
-        type: number
-        min: 400
-        max: 2000
-        unit_of_measurement: "ppm"
+        number:
+          min: 400
+          max: 2000
+          unit_of_measurement: "ppm"
     speed:
       name: Speed
-      description: "1-6. manual/fan — фиксированная скорость (min=max). auto — верхняя граница (min=0, max=speed). Облачный auto без mode + speed — верхняя граница, не фикс."
+      description: >-
+        1-6. fan — фиксированная скорость (min=max=текущая).
+        manual — фиксированная скорость (min=max=speed).
+        auto — верхняя граница (min=0, max=speed).
       selector:
-        type: number
-        min: 1
-        max: 6
+        number:
+          min: 1
+          max: 6
     targettemp:
       name: Target Temperature
-      description: "Целевая температура 10-30. Сама по себе не включает нагреватель (только heat)."
+      description: >-
+        Целевая температура 10-30. Сама по себе не включает нагреватель
+        (только heat).
       selector:
-        type: number
-        min: 10
-        max: 30
-        unit_of_measurement: "°C"
+        number:
+          min: 10
+          max: 30
+          unit_of_measurement: "°C"
     heat:
       name: Heater
-      description: "Нагреватель true/false. Режим зоны не меняет (heat допустим в auto)."
+      description: >-
+        Нагреватель true/false. Работает независимо от mode.
       selector:
-        type: boolean
+        boolean:
     swing:
       name: Swing
-      description: "indoor/both/outdoor (gate 0/1/2). При явном mode=auto игнорируется (gate в auto не применяется). Без явного mode при облачном auto корректирует payload в manual."
+      description: >-
+        indoor/both/outdoor (gate 0/1/2). При явном mode=auto игнорируется
+        (gate в auto не применяется). Без явного mode при облачном auto
+        корректирует payload в manual.
       selector:
-        type: select
-        options:
-          - "indoor"
-          - "both"
-          - "outdoor"
-
+        select:
+          options:
+            - "indoor"
+            - "both"
+            - "outdoor"
 force_refresh:
   name: Force Refresh
-  description: "Принудительно перечитывает статус из облака Tion (минуя кэш). Без entity_id — все записи интеграции; с entity_id — только указанные координаторы (дубликаты пропускаются)."
+  description: >-
+    Принудительно перечитывает статус из облака Tion (минуя кэш).
+    Без entity_id — все записи интеграции;
+    с entity_id — только указанные координаторы (дубликаты пропускаются).
   fields:
     entity_id:
       name: Entity
-      description: "climate-сущности Tion. Пусто — все записи интеграции neo_tion."
+      description: >-
+        climate-сущности Tion. Пусто — все записи интеграции neo_tion.
       required: false
       selector:
-        type: entity
-        domain: climate
-        integration: neo_tion
-        multiple: true
+        entity:
+          domain: climate
+          integration: neo_tion
+          multiple: true

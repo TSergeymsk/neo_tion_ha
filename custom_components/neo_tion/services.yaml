@@ -18,7 +18,7 @@ set_breezer:
           - "auto"
     targetco2:
       name: Target CO2
-      description: "Цель CO2 зоны (setpoint auto). Локально + best-effort push зоны; без вызова в библиотеке значение локальное (WARNING в журнале)."
+      description: "Цель CO2 зоны (setpoint auto). Локально + best-effort push зоны (zone.set_target_co2 / api.set_zone_target_co2); без вызова в библиотеке значение локальное (WARNING в журнале)."
       selector:
         type: number
         min: 400
@@ -26,14 +26,14 @@ set_breezer:
         unit_of_measurement: "ppm"
     speed:
       name: Speed
-      description: "1-6. manual/fan — фиксированная скорость (min=max). auto — верхняя граница (min=0). Облачный auto + speed без явного mode — верхняя граница."
+      description: "1-6. manual/fan — фиксированная скорость (min=max). auto — верхняя граница (min=0, max=speed). Облачный auto без mode + speed — верхняя граница, не фикс."
       selector:
         type: number
         min: 1
         max: 6
     targettemp:
       name: Target Temperature
-      description: "Целевая температура 10-30. Сама по себе нагреватель не включает (только heat)."
+      description: "Целевая температура 10-30. Сама по себе не включает нагреватель (только heat)."
       selector:
         type: number
         min: 10
@@ -46,7 +46,7 @@ set_breezer:
         type: boolean
     swing:
       name: Swing
-      description: "indoor/both/outdoor (gate 0/1/2). При явном mode=auto игнорируется. Без явного mode при облачном auto корректирует payload в manual (gate применяется)."
+      description: "indoor/both/outdoor (gate 0/1/2). При явном mode=auto игнорируется (gate в auto не применяется). Без явного mode при облачном auto корректирует payload в manual."
       selector:
         type: select
         options:

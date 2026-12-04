@@ -121,9 +121,8 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
             return
 
         if hvac_mode == HVACMode.AUTO:
-            # auto живёт на зоне: best-effort push зоны. zone.mode локально НЕ
-            # пишем (общий объект отравлял state — прогон 04.12); push при
-            # успехе сам доводит облако, следующий fetch покажет auto.
+            # auto живёт на зоне: best-effort push зоны. Объект зоны НЕ пишем
+            # (общий, отравлял state). payload устройства — manual.
             if zone is not None:
                 try:
                     await self.hass.async_add_executor_job(
@@ -131,12 +130,10 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
                     )
                 except Exception as err:
                     _LOGGER.debug("zone-mode push (auto) failed: %s", err)
-            # Payload устройства — manual: auto-payload ломал применение
-            # device-параметров (state=auto, temp/speed/gate застревали).
-            await self._send_full_command(zone_mode="manual", gate=1)
+            await self._send_full_command(zone_mode="manual", gate=0)
             return
 
-        # FAN_ONLY: payload manual; зону локально не мутируем.
+        # FAN_ONLY: payload manual; зону локально не пишем; push best-effort.
         if zone is not None:
             try:
                 await self.hass.async_add_executor_job(
@@ -162,8 +159,8 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         gate = SWING_TO_GATE.get(swing_mode, 2)
-        # gate игнорируется API в auto -> принудительно manual в payload;
-        # зону локально не мутируем (best-effort push только).
+        # gate игнорируется API в auto -> принудительно manual в payload.
+        # Объект зоны локально не пишем; push best-effort.
         device = self.coordinator.devices.get(self._device_guid)
         zone = getattr(device, "zone", None) if device else None
         if zone is not None:
@@ -216,8 +213,8 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
         if power is not None:
             device._is_on = power
-        # zone.mode НИКОГДА не пишется локально (см. __init__.py и комментарий
-        # в hvac_mode). Payload-значение — единственное, что уходит в команду.
+        # zone_mode: значение уходит только в payload (zone_mode param больше
+        # не пишет zone.mode — общий объект отравлял state; см. __init__.py).
         if speed_min is not None:
             device.speed_min_set = speed_min
         if speed_max is not None:

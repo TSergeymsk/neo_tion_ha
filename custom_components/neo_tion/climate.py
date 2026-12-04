@@ -121,34 +121,29 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
             return
 
         if hvac_mode == HVACMode.AUTO:
-            # auto живёт на зоне, а не на бризере: best-effort push зоны.
-            # Локально zone.mode НЕ пишем (общий объект отравлял бы state —
-            # прогон 04.12), только при удавшемся push. Payload устройства —
-            # manual (auto-payload ломает применение параметров).
+            # auto живёт на зоне: best-effort push зоны. zone.mode локально НЕ
+            # пишем (общий объект отравлял state — прогон 04.12); push при
+            # успехе сам доводит облако, следующий fetch покажет auto.
             if zone is not None:
                 try:
-                    pushed = await self.hass.async_add_executor_job(
+                    await self.hass.async_add_executor_job(
                         _push_zone_mode, self.coordinator, device, zone, "auto"
                     )
                 except Exception as err:
-                    pushed = False
                     _LOGGER.debug("zone-mode push (auto) failed: %s", err)
-                if pushed:
-                    zone.mode = "auto"
-            await self._send_full_command(zone_mode="manual", gate=0)
+            # Payload устройства — manual: auto-payload ломал применение
+            # device-параметров (state=auto, temp/speed/gate застревали).
+            await self._send_full_command(zone_mode="manual", gate=1)
             return
 
-        # FAN_ONLY: payload manual; зону не мутируем (облако manual).
+        # FAN_ONLY: payload manual; зону локально не мутируем.
         if zone is not None:
             try:
-                pushed = await self.hass.async_add_executor_job(
+                await self.hass.async_add_executor_job(
                     _push_zone_mode, self.coordinator, device, zone, "manual"
                 )
             except Exception as err:
-                pushed = False
                 _LOGGER.debug("zone-mode push (manual) failed: %s", err)
-            if pushed:
-                zone.mode = "manual"
         limit = int(getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6))
         await self._send_full_command(
             power=True, zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed
@@ -168,19 +163,16 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         gate = SWING_TO_GATE.get(swing_mode, 2)
         # gate игнорируется API в auto -> принудительно manual в payload;
-        # зону локально не мутируем, best-effort push.
+        # зону локально не мутируем (best-effort push только).
         device = self.coordinator.devices.get(self._device_guid)
         zone = getattr(device, "zone", None) if device else None
         if zone is not None:
             try:
-                pushed = await self.hass.async_add_executor_job(
+                await self.hass.async_add_executor_job(
                     _push_zone_mode, self.coordinator, device, zone, "manual"
                 )
             except Exception as err:
-                pushed = False
                 _LOGGER.debug("zone-mode push (manual, swing) failed: %s", err)
-            if pushed:
-                zone.mode = "manual"
         await self._send_full_command(power=True, zone_mode="manual", gate=gate)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
@@ -224,9 +216,8 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
         if power is not None:
             device._is_on = power
-        # zone.mode локально НЕ пишем: координатор читает тот же объект, и
-        # любое «auto» переживает fetch (сброс из coordinator.data для зоны —
-        # no-op). Режим зоны меняется только best-effort push при успехе.
+        # zone.mode НИКОГДА не пишется локально (см. __init__.py и комментарий
+        # в hvac_mode). Payload-значение — единственное, что уходит в команду.
         if speed_min is not None:
             device.speed_min_set = speed_min
         if speed_max is not None:

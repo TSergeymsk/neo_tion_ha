@@ -8,7 +8,7 @@ set_breezer:
   fields:
     mode:
       name: Mode
-      description: "off|fan|manual = устройство (зона manual). auto = зона whole house: best-effort push зоны (в этой версии tion вызова нет, state fan_only); auto НЕ уезжает в payload устройства (ломает применение device-параметров). Конфликты: auto+swing -> swing игнорируется; auto+speed -> верхняя граница (min=0)."
+      description: "off|fan|manual = устройство (зона manual). auto = зона whole house: best-effort push зоны, вызова в этой версии tion нет (state fan_only); auto НЕ уезжает в payload устройства (ломает применение device-параметров). auto+swing -> swing игнорируется; auto+speed -> верхняя граница (min=0)."
       selector:
         type: select
         options:
@@ -18,7 +18,7 @@ set_breezer:
           - "auto"
     targetco2:
       name: Target CO2
-      description: "Цель CO2 зоны (setpoint auto). Локально + best-effort push зоны (zone.set_target_co2 / api.set_zone_target_co2); без вызова в библиотеке значение локальное (WARNING в журнале)."
+      description: "Цель CO2 зоны (setpoint auto). Локально + best-effort push зоны; без вызова в библиотеке значение локальное (WARNING в журнале)."
       selector:
         type: number
         min: 400
@@ -26,14 +26,14 @@ set_breezer:
         unit_of_measurement: "ppm"
     speed:
       name: Speed
-      description: "1-6. manual/fan — фиксированная скорость (min=max); auto — верхняя граница (min=0, max=speed); облачный auto без mode + speed — верхняя граница, не фикс."
+      description: "1-6. manual/fan — фиксированная скорость (min=max). auto — верхняя граница (min=0). Облачный auto + speed без явного mode — верхняя граница."
       selector:
         type: number
         min: 1
         max: 6
     targettemp:
       name: Target Temperature
-      description: "Целевая температура 10-30. Сама по себе не включает нагреватель (только heat)."
+      description: "Целевая температура 10-30. Сама по себе нагреватель не включает (только heat)."
       selector:
         type: number
         min: 10
@@ -56,7 +56,7 @@ set_breezer:
 
 force_refresh:
   name: Force Refresh
-  description: "Принудительно перечитывает статус из облака Tion (минуя кэш). entity_id пусто — все записи интеграции; список — только указанные координаторы (дубликаты пропускаются)."
+  description: "Принудительно перечитывает статус из облака Tion (минуя кэш). Без entity_id — все записи интеграции; с entity_id — только указанные координаторы (дубликаты пропускаются)."
   fields:
     entity_id:
       name: Entity

@@ -62,7 +62,12 @@ def _reset_device_from_cloud(device, cloud: dict) -> None:
     Сервис изменяет живой объект device; coordinator.devices подменяется
     целиком только при refresh. Без сброса параметры предыдущей команды
     (gate, speed_min/max, t_set, heater, target_co2 зоны) «протекают» в следующую.
-    is_on у Breezer — read-only property, backing-поле: _is_on.
+    is_on у Breezer — read-only property, backing-поле _is_on.
+
+    zone.mode НЕ пишется из cloud-снимка в живой объект: облачный режим зоны
+    читается координатором из того же объекта (getattr(zone, "mode")), поэтому
+    запись сюда была бы no-op и маскировала бы отравление. Правило одно:
+    current_zone.mode никогда не мутируется, если push зоны не удался.
     """
     try:
         device._is_on = bool(cloud.get("is_on", getattr(device, "_is_on", True)))
@@ -73,13 +78,11 @@ def _reset_device_from_cloud(device, cloud: dict) -> None:
         device.heater_enabled = bool(cloud.get("heater_enabled", getattr(device, "heater_enabled", False)))
         device.t_set = int(cloud.get("target_temperature", getattr(device, "t_set", 21)) or 21)
         zone = getattr(device, "zone", None)
-        if zone is not None:
-            zone.mode = cloud.get("zone_mode", getattr(zone, "mode", "manual"))
-            if "target_co2" in cloud:
-                try:
-                    zone.target_co2 = cloud["target_co2"]
-                except Exception as err:
-                    _LOGGER.debug("Failed to reset zone.target_co2 from cloud: %s", mask_secrets(err))
+        if zone is not None and "target_co2" in cloud:
+            try:
+                zone.target_co2 = cloud["target_co2"]
+            except Exception as err:
+                _LOGGER.debug("Failed to reset zone.target_co2 from cloud: %s", mask_secrets(err))
     except Exception as err:
         _LOGGER.debug("Failed to reset device state from cloud snapshot: %s", mask_secrets(err))
 
@@ -87,15 +90,17 @@ def _reset_device_from_cloud(device, cloud: dict) -> None:
 async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
     """Handle the set_breezer action.
 
-    Приоритет настроек (зона, а не устройство):
-      * mode=auto задан явно -> команда режима уходит в ЗОНУ (zone.set_mode / api.set_zone_mode),
-        а не в device.send(): auto живёт на зоне «whole house».
-      * Конфликты при явном auto: swing игнорируется (gate в auto API не применяет),
-        speed в auto — верхняя граница (min=0, max=speed), а не фикс.
-      * mode не задан -> облачный режим зоны из снимка (reset). Если при облачном auto
-        указан только «влияющий» параметр (swing) — режим корректируется в manual
-        и этот manual тоже уходит в push зоны.
-      * mode=fan -> зона manual (fan у зоны нет).
+    Режим зоны (auto живёт на зоне «whole house», не на устройстве):
+      * Явный mode=auto НЕ уезжает в payload команды устройства (auto-payload
+        ломает применение device-параметров: temp/speed/gate перестают
+        применяться — прогон 04.12, state=auto у тестов 15+). Это отдельный
+        best-effort push зоны; вызова в этой версии tion нет (warning),
+        зона в облаке остаётся manual, состояние fan_only документировано.
+      * mode не задан -> облачный режим зоны из coordinator.data (НЕ из живого
+        zone.mode — объект общий и переживает fetch; облачное auto + swing
+        («влияющий параметр») корректирует payload в manual, swing применяется).
+      * auto + swing: swing игнорируется; auto + speed: верхняя граница (min=0).
+      * fan -> зона manual (payload), у зоны fan нет.
       * off зону не трогает.
     """
     _LOGGER.debug("Action set_breezer called with data: %s", mask_secrets(call.data))
@@ -137,7 +142,10 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
         # Каждая команда стартует с последнего облачного состояния.
         _reset_device_from_cloud(device, coordinator.data.get(guid, {}))
         current_zone = getattr(device, "zone", None)
-        cloud_zone_mode = getattr(current_zone, "mode", "manual") if current_zone else "manual"
+        # Источник правды для облачного режима зоны — снимок coordinator.data,
+        # а не живой current_zone.mode (объект общий; локальная мутация
+        # «auto» отравляла state во всех последующих тестах прогона 04.12).
+        cloud_zone_mode = coordinator.data.get(guid, {}).get("zone_mode", "manual")
         limit = int(getattr(device, "_speed_limit", 6))
 
         if mode == "off":
@@ -155,54 +163,54 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
                 _LOGGER.error("Failed to send off command to %s: %s", guid, mask_secrets(err))
             continue
 
-        # Любая не-off команда подразумевает включённое устройство
-        # (иначе mode=fan после реального off оставит _is_on=False -> state off).
+        # Любая не-off команда подразумевает включённое устройство.
         device._is_on = True
 
-        # ---- Разрешение режима зоны (auto применяется к зоне) ----
+        # ---- Режим зоны (auto — зона, не устройство) ----
         explicit_mode = mode
         explicit_fan = explicit_mode == "fan"
+        explicit_auto = explicit_mode == "auto"
 
-        if explicit_fan:
-            zone_mode = "manual"
-        elif explicit_mode in ("manual", "auto"):
-            zone_mode = explicit_mode
-        else:
-            # mode не задан: облачный режим зоны; swing без явного mode
-            # при облачном auto корректирует зону в manual (swing в auto не применим).
-            zone_mode = cloud_zone_mode
-            if swing is not None and zone_mode == "auto":
-                zone_mode = "manual"
+        # auto в payload устройства никогда не шлём (ломает применение параметров).
+        payload_zone_mode = "manual"
 
-        # swing в явном/унаследованном auto игнорируется (gate не шлём в auto).
-        apply_swing = swing is not None and zone_mode != "auto"
-
-        if current_zone is not None:
-            current_zone.mode = zone_mode
-            if zone_mode != cloud_zone_mode:
+        if explicit_auto:
+            # auto — команда зоны: best-effort push; локальный zone.mode НЕ мутируем
+            # (push отсутствует -> объект остаётся manual = облако = state fan_only).
+            if current_zone is not None:
                 pushed = await hass.async_add_executor_job(
-                    _push_zone_mode, coordinator, device, current_zone, zone_mode
+                    _push_zone_mode, coordinator, device, current_zone, "auto"
                 )
-                if not pushed:
-                    if zone_mode == "auto":
-                        _LOGGER.warning(
-                            "mode=%s belongs to the zone, not the breezer; this tion version has no "
-                            "zone-mode push call, the cloud zone stays %s (state stays fan_only "
-                            "until the library exposes set_zone_mode / set_auto_mode)",
-                            zone_mode, cloud_zone_mode,
-                        )
-                    else:
+                if pushed:
+                    current_zone.mode = "auto"
+                else:
+                    _LOGGER.warning(
+                        "mode=auto belongs to the zone, not the breezer; this tion version has no "
+                        "zone-mode push call (cloud zone stays manual, state stays fan_only until "
+                        "the library exposes set_zone_mode / set_auto_mode)"
+                    )
+        elif explicit_mode in ("manual", "fan"):
+            payload_zone_mode = "manual"
+        else:
+            # mode не задан: облачный режим зоны; swing — «влияющий параметр»:
+            # при облачном auto корректируем payload в manual, swing применяется.
+            if cloud_zone_mode == "auto":
+                payload_zone_mode = "manual"
+                if current_zone is not None:
+                    pushed = await hass.async_add_executor_job(
+                        _push_zone_mode, coordinator, device, current_zone, "manual"
+                    )
+                    if not pushed:
                         _LOGGER.debug(
-                            "zone-mode push (%s) not available in this tion version", zone_mode
+                            "zone-mode push (manual) not available in this tion version"
                         )
 
-        # ---- Параметры устройства (только когда зона не auto, если не сказано иначе) ----
-        if zone_mode == "auto":
-            if speed is not None:
-                # auto: speed — верхняя граница (min=0), не фикс.
-                device.speed_min_set = 0
-                device.speed_max_set = int(speed)
-            # gate/swing в auto не трогаем: API их игнорирует (явный конфликт -> проигнорирован).
+        # Скорость: в auto (явном или унаследованном облачном) — верхняя граница,
+        # иначе — фикс. Скорость 0 в не-auto недопустима (guard 1/1).
+        effective_auto = explicit_auto or (explicit_mode is None and cloud_zone_mode == "auto")
+        if effective_auto and speed is not None:
+            device.speed_min_set = 0
+            device.speed_max_set = int(speed)
         else:
             if explicit_fan:
                 device.speed_min_set = 0
@@ -211,27 +219,27 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
                 device.speed_min_set = int(speed)
                 device.speed_max_set = int(speed)
                 device.speed = int(speed)
-            if apply_swing:
-                device.gate = SWING_TO_GATE.get(str(swing).lower(), 2)
 
-        # Скорость 0 в не-auto недопустима (guard): поднимаем до 1 и фиксируем min/max,
-        # иначе fan_mode получит "0" из min==max==0 (после off остаётся speed=0).
-        if zone_mode != "auto" and speed is None and getattr(device, "speed", 0) == 0:
+        if not effective_auto and speed is None and getattr(device, "speed", 0) == 0:
             device.speed = 1
             device.speed_min_set = 1
             device.speed_max_set = 1
 
         if target_temp is not None:
             device.t_set = int(target_temp)
-            # temp сама по себе не управляет нагревателем — только heat
-            # (иначе «temp без heat» неявно включает нагреватель).
+            # temp сама по себе нагреватель не включает — только heat.
 
         if heat is not None:
             device.heater_enabled = heat
-            if heat and zone_mode != "auto" and getattr(device, "speed", 0) == 0:
+            if heat and not effective_auto and getattr(device, "speed", 0) == 0:
                 device.speed = 1
                 device.speed_min_set = 1
                 device.speed_max_set = 1
+
+        # Явный auto + swing: swing игнорируется (gate в auto не применяется).
+        # Унаследованный облачный auto + swing (влияющий параметр) -> manual, gate применяется.
+        if swing is not None and not explicit_auto:
+            device.gate = SWING_TO_GATE.get(str(swing).lower(), 2)
 
         if target_co2 is not None and current_zone is not None:
             try:
@@ -249,11 +257,11 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
                 )
 
         _LOGGER.debug(
-            "Sending single command to %s: speed=%s, heater=%s, zone_mode=%s, min=%s, max=%s, gate=%s",
+            "Sending single command to %s: speed=%s, heater=%s, payload_zone_mode=%s, min=%s, max=%s, gate=%s",
             getattr(device, "name", guid),
             getattr(device, "speed", "?"),
             getattr(device, "heater_enabled", "?"),
-            zone_mode,
+            payload_zone_mode,
             getattr(device, "speed_min_set", "?"),
             getattr(device, "speed_max_set", "?"),
             getattr(device, "gate", "?"),
@@ -320,9 +328,7 @@ async def _handle_force_refresh(hass: HomeAssistant, call: ServiceCall) -> None:
         try:
             await coordinator.async_fast_refresh(delay=0)
         except Exception as err:
-            _LOGGER.error(
-                "Force refresh failed for %s: %s", guid, mask_secrets(err)
-            )
+            _LOGGER.error("Force refresh failed for %s: %s", guid, mask_secrets(err))
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -353,9 +359,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         DOMAIN,
         SERVICE_FORCE_REFRESH,
         _force_refresh,
-        schema=vol.Schema({
-            vol.Optional("entity_id"): cv.entity_ids,
-        }),
+        schema=vol.Schema({vol.Optional("entity_id"): cv.entity_ids}),
     )
 
     return True

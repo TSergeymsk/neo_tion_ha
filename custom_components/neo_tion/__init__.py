@@ -52,14 +52,17 @@ def _find_coordinator(hass: HomeAssistant, guid: str) -> TionDataUpdateCoordinat
     return None
 
 
+def _zone_key(zone, device) -> str | None:
+    return getattr(zone, "guid", None) or getattr(zone, "zone_guid", None) or getattr(device, "guid", None)
+
+
 def _push_zone_target_co2(coordinator, device, zone, value: int) -> bool:
     """Отправить target_co2 зоны в облако, если версия библиотеки tion это умеет.
 
-    Breezer.send() в python-tion шлёт состояние устройства (speed/t_set/heater/gate),
-    а не setpoint CO2 зоны (это цель auto-режима). В разных версиях библиотеки
-    вызов называется по-разному — пробуем все известные варианты. Без него
-    значение остаётся только на локальном объекте Zone, и сенсор target_co2
-    читает локальную мутацию (ложный PASS).
+    device.send() шлёт состояние устройства (speed/t_set/heater/gate),
+    а не setpoint CO2 зоны (цель auto-режима). Пробуем известные имена
+    вызовов библиотеки; без них значение остаётся локальным, и сенсор
+    target_co2 читает локальную мутацию (PASS по нему ничего не доказывает).
     """
     fn = getattr(zone, "set_target_co2", None) or getattr(device, "set_target_co2", None)
     if callable(fn):
@@ -72,15 +75,46 @@ def _push_zone_target_co2(coordinator, device, zone, value: int) -> bool:
 
     api = getattr(coordinator, "_api", None)
     if api is not None:
-        zone_key = getattr(zone, "guid", None) or getattr(zone, "zone_guid", None) or getattr(device, "guid", None)
+        key = _zone_key(zone, device)
         for name in ("set_zone_target_co2", "set_target_co2", "set_zone_co2"):
             fn = getattr(api, name, None)
             if callable(fn):
                 try:
-                    fn(zone_key, value)
+                    fn(key, value)
                     return True
                 except Exception as err:
-                    _LOGGER.debug("api.%s(%s, %s) failed: %s", name, zone_key, value, mask_secrets(err))
+                    _LOGGER.debug("api.%s(%s, %s) failed: %s", name, key, value, mask_secrets(err))
+                    return False
+    return False
+
+
+def _push_zone_mode(coordinator, device, zone, mode: str) -> bool:
+    """Отправить режим зоны (auto/manual) в облако, если библиотека умеет.
+
+    device.send() в python-tion не пушит zone.mode: команда с mode=auto
+    локально ставит zone.mode='auto', но облако остаётся manual (тесты 22-24:
+    state=fan_only после mode=auto). Пробуем zone.set_mode / api.*.
+    """
+    fn = getattr(zone, "set_mode", None) or getattr(device, "set_zone_mode", None)
+    if callable(fn):
+        try:
+            fn(mode)
+            return True
+        except Exception as err:
+            _LOGGER.debug("zone.set_mode(%s) failed: %s", mode, mask_secrets(err))
+            return False
+
+    api = getattr(coordinator, "_api", None)
+    if api is not None:
+        key = _zone_key(zone, device)
+        for name in ("set_zone_mode", "set_mode", "set_zone_state", "set_auto_mode"):
+            fn = getattr(api, name, None)
+            if callable(fn):
+                try:
+                    fn(key, mode)
+                    return True
+                except Exception as err:
+                    _LOGGER.debug("api.%s(%s, %s) failed: %s", name, key, mode, mask_secrets(err))
                     return False
     return False
 
@@ -171,7 +205,8 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
                 _LOGGER.error("Failed to send off command to %s: %s", guid, mask_secrets(err))
             continue
 
-        # Любая не-off команда подразумевает включённое устройство.
+        # Любая не-off команда подразумевает включённое устройство
+        # (иначе mode=fan после реального off оставит _is_on=False -> state off).
         device._is_on = True
 
         effective_mode = mode
@@ -181,6 +216,8 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
             effective_mode = "manual"
         if heat is not None:
             effective_mode = "manual"
+
+        zone_mode_changed = mode is not None
 
         if effective_mode in ("fan", "manual"):
             if current_zone:
@@ -223,6 +260,16 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
         elif effective_mode == "auto":
             device.gate = 1  # both
 
+        if zone_mode_changed and current_zone is not None:
+            pushed = _push_zone_mode(coordinator, device, current_zone, current_zone.mode)
+            if not pushed and current_zone.mode == "auto":
+                _LOGGER.warning(
+                    "mode=%s set on the local zone only — this tion version has no zone-mode push "
+                    "call, the cloud zone stays manual (state stays fan_only); tests 22-24 will FAIL "
+                    "until the library exposes zone/auto push",
+                    current_zone.mode,
+                )
+
         if target_co2 is not None and current_zone is not None:
             try:
                 current_zone.target_co2 = int(target_co2)
@@ -230,9 +277,9 @@ async def _handle_set_breezer(hass: HomeAssistant, call: ServiceCall) -> None:
                 _LOGGER.warning("Failed to set target_co2 on zone: %s", mask_secrets(err))
             if not _push_zone_target_co2(coordinator, device, current_zone, int(target_co2)):
                 _LOGGER.warning(
-                    "targetco2=%s set on the local zone only — this tion version has no "
-                    "zone/co2 push call, the cloud value is unchanged (sensor target_co2 "
-                    "still reads the local mutation, so a PASS there proves nothing)",
+                    "targetco2=%s set on the local zone only — this tion version has no zone/co2 push "
+                    "call, the cloud value is unchanged (sensor target_co2 will still read the local "
+                    "value, so a PASS there proves nothing)",
                     target_co2,
                 )
 

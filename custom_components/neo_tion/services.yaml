@@ -9,24 +9,22 @@ set_breezer:
     mode:
       name: Mode
       description: >-
-        off|fan|manual = устройство (зона manual).
-        auto = автоуправление скоростью по CO2 (minspeed=0, maxspeed задаётся
-        через speed); работает только при swing/gate=outdoor.
-        auto НЕ уезжает в payload устройства (ломает применение device-параметров).
-        auto+swing -> swing игнорируется; auto+speed -> верхняя граница (min=0).
+        off|fan|auto. off — выключить (speed=0 для fan, speed_max_set=0 для auto).
+        fan — фиксированная скорость (speed_min_set=speed_max_set=speed).
+        auto — автоуправление скоростью по CO2 (speed_min_set=0,
+        speed_max_set=speed); при переключении в auto gate принудительно
+        становится outdoor (2).
       selector:
         select:
           options:
             - "off"
             - "fan"
-            - "manual"
             - "auto"
     targetco2:
       name: Target CO2
       description: >-
-        Цель CO2 зоны (setpoint auto). Локально + best-effort push зоны
-        (zone.set_target_co2 / api.set_zone_target_co2); без вызова в библиотеке
-        значение локальное (WARNING в журнале).
+        Целевой уровень CO2 для зоны (breezer.zone.target_co2).
+        Работает только в режиме auto.
       selector:
         number:
           min: 400
@@ -35,9 +33,9 @@ set_breezer:
     speed:
       name: Speed
       description: >-
-        1-6. fan — фиксированная скорость (min=max=текущая).
-        manual — фиксированная скорость (min=max=speed).
-        auto — верхняя граница (min=0, max=speed).
+        1-6. При mode=fan — фиксированная скорость (min=max=speed).
+        При mode=auto — верхняя граница (min=0, max=speed).
+        Если mode не указан, но указан speed — действует как fan (фикс).
       selector:
         number:
           min: 1
@@ -45,8 +43,8 @@ set_breezer:
     targettemp:
       name: Target Temperature
       description: >-
-        Целевая температура 10-30. Сама по себе не включает нагреватель
-        (только heat).
+        Целевая температура 10-30 (breezer.t_set).
+        Сама по себе не включает нагреватель (только heat=true).
       selector:
         number:
           min: 10
@@ -55,15 +53,17 @@ set_breezer:
     heat:
       name: Heater
       description: >-
-        Нагреватель true/false. Работает независимо от mode.
+        Принудительно включить (true) или выключить (false) нагреватель
+        (breezer.heater_enabled). Не зависит от mode.
       selector:
         boolean:
     swing:
       name: Swing
       description: >-
-        indoor/both/outdoor (gate 0/1/2). При явном mode=auto игнорируется
-        (gate в auto не применяется). Без явного mode при облачном auto
-        корректирует payload в manual.
+        indoor (gate=0) / both (gate=1) / outdoor (gate=2).
+        Если указан вместе с mode=auto — игнорируется.
+        Если текущий режим auto и указан swing (без mode) — swing
+        применяется, а зона переключается в manual.
       selector:
         select:
           options:
@@ -75,7 +75,7 @@ force_refresh:
   description: >-
     Принудительно перечитывает статус из облака Tion (минуя кэш).
     Без entity_id — все записи интеграции;
-    с entity_id — только указанные координаторы (дубликаты пропускаются).
+    с entity_id — только указанные координаторы.
   fields:
     entity_id:
       name: Entity

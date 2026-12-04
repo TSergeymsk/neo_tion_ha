@@ -36,6 +36,74 @@ def create_tion_api(email: str, password: str) -> TionApi:
             return TionApi(email, password)
 
 
+def _zone_key(zone, device) -> str | None:
+    """Идентификатор зоны для вызовов API: guid зоны, иначе guid устройства."""
+    return getattr(zone, "guid", None) or getattr(zone, "zone_guid", None) or getattr(device, "guid", None)
+
+
+def _push_zone_mode(coordinator, device, zone, mode: str) -> bool:
+    """Отправить режим зоны (auto/manual) в облако, если библиотека это умеет.
+
+    device.send() в python-tion шлёт состояние устройства (speed/t_set/heater/gate),
+    а не zone.mode — auto у зоны «whole house» живёт отдельным вызовом. Пробуем
+    известные имена (zone.set_mode / device.set_zone_mode / api.set_zone_mode и т.п.).
+    Возвращает False, если вызова в этой версии библиотеки нет (облако не меняется).
+    """
+    fn = getattr(zone, "set_mode", None) or getattr(device, "set_zone_mode", None)
+    if callable(fn):
+        try:
+            fn(mode)
+            return True
+        except Exception as err:
+            _LOGGER.debug("zone.set_mode(%s) failed: %s", mode, mask_secrets(err))
+            return False
+
+    api = getattr(coordinator, "_api", None)
+    if api is not None:
+        key = _zone_key(zone, device)
+        for name in ("set_zone_mode", "set_mode", "set_zone_state", "set_auto_mode"):
+            fn = getattr(api, name, None)
+            if callable(fn):
+                try:
+                    fn(key, mode)
+                    return True
+                except Exception as err:
+                    _LOGGER.debug("api.%s(%s, %s) failed: %s", name, key, mode, mask_secrets(err))
+                    return False
+    return False
+
+
+def _push_zone_target_co2(coordinator, device, zone, value: int) -> bool:
+    """Отправить target_co2 зоны в облако, если библиотека это умеет.
+
+    device.send() не шлёт setpoint CO2 зоны (цель auto-режима). Без вызова
+    значение остаётся локальным и сенсор target_co2 читает мутацию — PASS по
+    нему ничего не доказывает. Пробуем известные имена библиотеки.
+    """
+    fn = getattr(zone, "set_target_co2", None) or getattr(device, "set_target_co2", None)
+    if callable(fn):
+        try:
+            fn(value)
+            return True
+        except Exception as err:
+            _LOGGER.debug("zone.set_target_co2(%s) failed: %s", value, mask_secrets(err))
+            return False
+
+    api = getattr(coordinator, "_api", None)
+    if api is not None:
+        key = _zone_key(zone, device)
+        for name in ("set_zone_target_co2", "set_target_co2", "set_zone_co2"):
+            fn = getattr(api, name, None)
+            if callable(fn):
+                try:
+                    fn(key, value)
+                    return True
+                except Exception as err:
+                    _LOGGER.debug("api.%s(%s, %s) failed: %s", name, key, value, mask_secrets(err))
+                    return False
+    return False
+
+
 class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Coordinator to fetch data from the Tion cloud API."""
 
@@ -65,9 +133,8 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ) from err
 
     def _fetch_data_sync(self, force: bool = False) -> dict[str, Any]:
-        # Всегда читать свежие данные из облака: при force=False периодический
-        # опрос отдавал кэш библиотеки tion (`_last_update`), и изменения,
-        # отправленные командами, появлялись в состояниях только через ~60 с.
+        # Всегда свежий fetch: при force=False периодический опрос отдавал кэш
+        # библиотеки tion (_last_update), и изменения команд появлялись через ~60 с.
         if self._api is None:
             self._api = create_tion_api(self._email, self._password)
 
@@ -132,8 +199,8 @@ class TionDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Force refresh from cloud.
 
         delay — пауза перед опросом (нужна после отправки команды, чтобы API
-        успел зафиксировать изменения; облаку Tion 2 с не хватает, поэтому
-        по умолчанию 5 с). Для ручного рефреша вызывать с delay=0.
+        успел зафиксировать изменения; облаку Tion 2 с не хватало, по умолчанию 5).
+        Для ручного вызова (force_refresh без задержки) — delay=0.
         """
         if delay > 0:
             await asyncio.sleep(delay)

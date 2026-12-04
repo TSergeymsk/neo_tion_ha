@@ -8,7 +8,16 @@ set_breezer:
   fields:
     mode:
       name: Mode
-      description: "off - выключен, fan/manual - заданная скорость, auto - автоматическая"
+      description: >
+        off — выключен (устройство, зона не трогается);
+        fan/manual — заданная скорость, зона переводится в manual (fan у зоны нет);
+        auto — АВТОМАТИЧЕСКИЙ РЕЖИМ ЗОНЫ: команда уходит в зону «whole house»
+        (zone.set_mode / api.set_zone_mode), а не в device.send() (он зону не шлёт).
+        Приоритет при конфликтах: явный mode побеждает — mode=auto + swing: swing
+        игнорируется (gate в auto API не применяет); mode=auto + speed: speed —
+        верхняя граница (min=0), не фикс. Если mode не задан, берётся облачный
+        режим зоны; «влияющий» параметр без mode (swing при облачном auto)
+        корректирует зону в manual (swing в auto бессмыслен).
       selector:
         select:
           options:
@@ -18,7 +27,12 @@ set_breezer:
             - "auto"
     targetco2:
       name: Target CO2
-      description: Desired CO2 level in ppm (for auto mode).
+      description: >
+        Цель CO2 зоны (setpoint auto-режима). Применяется к зоне и уходит в облако
+        best-effort (zone.set_target_co2 / api.set_zone_target_co2); если в
+        установленной версии библиотеки tion вызова нет — значение остаётся
+        локальным (WARNING в журнале), сенсор target_co2 тогда читает локальную
+        мутацию и PASS по нему ничего не доказывает.
       selector:
         number:
           min: 400
@@ -26,14 +40,16 @@ set_breezer:
           unit_of_measurement: "ppm"
     speed:
       name: Speed
-      description: "1-6. В manual задаёт фиксированную скорость. В auto — верхнюю границу (min=0)."
+      description: >
+        1-6. В manual/fan — фиксированная скорость (min=max). В auto — верхняя
+        граница (min=0, max=speed).
       selector:
         number:
           min: 1
           max: 6
     targettemp:
       name: Target Temperature
-      description: Desired heating temperature.
+      description: Desired heating temperature. Сама по себе не включает нагреватель (только heat).
       selector:
         number:
           min: 10
@@ -41,18 +57,20 @@ set_breezer:
           unit_of_measurement: "°C"
     heat:
       name: Heater
-      description: Turn heater on/off. Forces manual mode.
+      description: Turn heater on/off. Не меняет режим зоны (heat в auto допустим).
       selector:
-        boolean:
+        boolean: true
     swing:
       name: Swing
-      description: Louver position. Forces manual mode.
+      description: >
+        Louver position (indoor/both/outdoor). В явном mode=auto игнорируется.
+        Без явного mode при облачном auto корректирует зону в manual.
       selector:
         select:
           options:
             - "indoor"
-            - "outdoor"
             - "both"
+            - "outdoor"
 
 force_refresh:
   name: Force Refresh

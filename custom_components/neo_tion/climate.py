@@ -15,7 +15,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import SWING_TO_GATE
-from .coordinator import TionDataUpdateCoordinator
+from .coordinator import TionDataUpdateCoordinator, _push_zone_mode
 from .entity import TionEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -94,9 +94,9 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
 
     @property
     def fan_mode(self) -> str | None:
-        # Облачный атрибут speed обновляется с задержкой (в логе после
-        # speed=1 облако ещё отдаёт speed=4.0 при min=max=1), поэтому при
-        # фиксированной скорости берём её из min_speed == max_speed.
+        # Облачный speed обновляется с задержкой (в логе при min=max=1 облако
+        # ещё отдавало speed=4.0), поэтому при фиксированной скорости берём её
+        # из min_speed == max_speed.
         min_speed = self._device_data.get("min_speed")
         max_speed = self._device_data.get("max_speed")
         if min_speed is not None and max_speed is not None and min_speed == max_speed and min_speed > 0:
@@ -111,19 +111,42 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
         return self._device_data.get("swing_mode", SWING_OUTDOOR)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        device = self.coordinator.devices.get(self._device_guid)
+        zone = getattr(device, "zone", None) if device else None
+
         if hvac_mode == HVACMode.OFF:
             await self._send_full_command(
                 power=False, speed_min=0, speed_max=0, heater_enabled=False, gate=0
             )
-        elif hvac_mode == HVACMode.AUTO:
+            return
+
+        if hvac_mode == HVACMode.AUTO:
+            # auto живёт на зоне «whole house», а не на бризере: локально
+            # zone.mode=auto + best-effort push зоны (device.send зону не шлёт).
+            if zone is not None:
+                zone.mode = "auto"
+                try:
+                    await self.hass.async_add_executor_job(
+                        _push_zone_mode, self.coordinator, device, zone, "auto"
+                    )
+                except Exception as err:
+                    _LOGGER.debug("zone-mode push (auto) failed: %s", err)
             await self._send_full_command(zone_mode="auto", gate=1)
-        else:
-            limit = int(
-                getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6)
-            )
-            await self._send_full_command(
-                power=True, zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed
-            )
+            return
+
+        # FAN_ONLY: зона manual, скорость = последняя (как async_turn_on).
+        if zone is not None:
+            zone.mode = "manual"
+            try:
+                await self.hass.async_add_executor_job(
+                    _push_zone_mode, self.coordinator, device, zone, "manual"
+                )
+            except Exception as err:
+                _LOGGER.debug("zone-mode push (manual) failed: %s", err)
+        limit = int(getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6))
+        await self._send_full_command(
+            power=True, zone_mode="manual", speed_min=0, speed_max=limit, speed=self._last_speed
+        )
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         speed = int(fan_mode)
@@ -132,13 +155,26 @@ class TionBreezerClimate(TionEntity, ClimateEntity):
         limit = int(
             getattr(self.coordinator.devices.get(self._device_guid), "_speed_limit", 6)
         )
+        zone = getattr(self.coordinator.devices.get(self._device_guid), "zone", None)
+        if zone is not None:
+            zone.mode = "manual"
         await self._send_full_command(
             power=True, zone_mode="manual", speed_min=0, speed_max=limit, speed=speed
         )
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         gate = SWING_TO_GATE.get(swing_mode, 2)
-        # gate игнорируется API в auto -> принудительно manual
+        # gate игнорируется API в auto -> принудительно manual на зоне (push best-effort).
+        device = self.coordinator.devices.get(self._device_guid)
+        zone = getattr(device, "zone", None) if device else None
+        if zone is not None:
+            zone.mode = "manual"
+            try:
+                await self.hass.async_add_executor_job(
+                    _push_zone_mode, self.coordinator, device, zone, "manual"
+                )
+            except Exception as err:
+                _LOGGER.debug("zone-mode push (manual, swing) failed: %s", err)
         await self._send_full_command(power=True, zone_mode="manual", gate=gate)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:

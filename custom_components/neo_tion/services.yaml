@@ -1,6 +1,8 @@
-set_breezer:
-  name: Set Breezer
-  description: Configure Tion breezer parameters.
+set_zone:
+  name: Set Zone
+  description: >-
+    Управление зоной бризера: режим скорости, целевой CO2, скорость.
+    Если бризер привязан к зоне — команда уходит в зону.
   target:
     entity:
       domain: climate
@@ -9,22 +11,22 @@ set_breezer:
     mode:
       name: Mode
       description: >-
-        off|fan|auto. off — выключить (speed=0 для fan, speed_max_set=0 для auto).
-        fan — фиксированная скорость (speed_min_set=speed_max_set=speed).
-        auto — автоуправление скоростью по CO2 (speed_min_set=0,
-        speed_max_set=speed); при переключении в auto gate принудительно
-        становится outdoor (2).
+        auto — автоуправление скоростью по CO2; при переключении в auto
+        gate принудительно становится outdoor (2). speed (если задан) —
+        верхняя граница (speed_min_set=0, speed_max_set=speed).
+        manual — фиксированная скорость (speed_min_set=speed_max_set=speed,
+        если speed задан; иначе скорость не меняется).
+        off — выключить (is_on=false, speed=0).
       selector:
         select:
           options:
-            - "off"
-            - "fan"
             - "auto"
+            - "manual"
+            - "off"
     targetco2:
       name: Target CO2
       description: >-
-        Целевой уровень CO2 для зоны (breezer.zone.target_co2).
-        Работает только в режиме auto.
+        Целевой уровень CO2 зоны (zone.target_co2).
       selector:
         number:
           min: 400
@@ -33,54 +35,71 @@ set_breezer:
     speed:
       name: Speed
       description: >-
-        1-6. При mode=fan — фиксированная скорость (min=max=speed).
-        При mode=auto — верхняя граница (min=0, max=speed).
-        Если mode не указан, но указан speed — действует как fan (фикс).
+        1-6. При mode=auto — верхняя граница (0..speed).
+        При mode=manual — фиксированная скорость (min=max=speed).
+        Без mode — действует как manual (фикс).
       selector:
         number:
           min: 1
           max: 6
-    targettemp:
+
+set_heat:
+  name: Set Heat
+  description: >-
+    Управление подогревом. Параметры независимы друг от друга:
+    можно передать только heat, только temp, или оба.
+  target:
+    entity:
+      domain: climate
+      integration: neo_tion
+  fields:
+    heat:
+      name: Heater
+      description: Включить (true) или выключить (false) нагреватель.
+      selector:
+        boolean:
+    temp:
       name: Target Temperature
       description: >-
-        Целевая температура 10-30 (breezer.t_set).
-        Сама по себе не включает нагреватель (только heat=true).
+        Целевая температура 10-30. Сама по себе не включает и не выключает
+        нагреватель — только меняет t_set.
       selector:
         number:
           min: 10
           max: 30
           unit_of_measurement: "°C"
-    heat:
-      name: Heater
-      description: >-
-        Принудительно включить (true) или выключить (false) нагреватель
-        (breezer.heater_enabled). Не зависит от mode.
-      selector:
-        boolean:
+
+set_swing:
+  name: Set Swing
+  description: >-
+    Управление положением заслонки (gate). Если бризер в зоне с mode=auto
+    и устанавливается indoor/both — зона переключается в manual.
+  target:
+    entity:
+      domain: climate
+      integration: neo_tion
+  fields:
     swing:
       name: Swing
-      description: >-
-        indoor (gate=0) / both (gate=1) / outdoor (gate=2).
-        Если указан вместе с mode=auto — игнорируется.
-        Если текущий режим auto и указан swing (без mode) — swing
-        применяется, а зона переключается в manual.
+      description: indoor (gate=0) / both (gate=1) / outdoor (gate=2).
+      required: true
       selector:
         select:
           options:
             - "indoor"
             - "both"
             - "outdoor"
+
 force_refresh:
   name: Force Refresh
   description: >-
-    Принудительно перечитывает статус из облака Tion (минуя кэш).
+    Принудительно перечитывает статус из облака Tion.
     Без entity_id — все записи интеграции;
-    с entity_id — только указанные координаторы.
+    с entity_id — только указанные.
   fields:
     entity_id:
       name: Entity
-      description: >-
-        climate-сущности Tion. Пусто — все записи интеграции neo_tion.
+      description: climate-сущности Tion.
       required: false
       selector:
         entity:

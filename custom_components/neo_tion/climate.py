@@ -241,12 +241,12 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     ) -> None:
         """Apply zone settings. Missing fields fall back to last poll.
 
-        After the send, the coordinator is refreshed and `target_co2` is
-        verified against the cloud-reported value. If the cloud still
-        reports the old value (silent task failure, cloud-side auto
-        algorithm interfering, propagation delay), the send is retried
-        once. A second mismatch is logged as an error but not retried
-        again — nothing more we can reasonably do from here.
+        Verification is done by **state**, not by `send()` return value:
+        the cloud can apply a change but `wait_for_task` times out
+        (returns False), and vice versa — `send()` returns True before
+        the cloud has actually applied the change. So after every send
+        we refresh and compare against the desired state; a single retry
+        is attempted on mismatch, regardless of what `send()` returned.
         """
         data = self._data
         if mode is None:
@@ -262,61 +262,58 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             )
             return
 
-        ok = await self.hass.async_add_executor_job(
-            self._apply_zone_sync, mode, target_co2
-        )
-        await self.coordinator.async_refresh()
+        want_mode = mode
+        want_co2 = int(target_co2) if target_co2 is not None else None
 
-        if not ok:
-            _LOGGER.warning(
-                "set_zone failed (mode=%s, target_co2=%s) for %s",
-                mode,
-                target_co2,
-                self._guid,
+        for attempt in (1, 2):
+            ok = await self.hass.async_add_executor_job(
+                self._apply_zone_sync, want_mode, want_co2
             )
-            return
+            await self.coordinator.async_refresh()
 
-        if target_co2 is None or not self.coordinator.last_update_success:
-            return
+            if not self.coordinator.last_update_success:
+                _LOGGER.warning(
+                    "set_zone attempt %d: refresh failed for %s",
+                    attempt,
+                    self._guid,
+                )
+                return
 
-        current = self._data.get("target_co2")
-        if current is None or int(current) == int(target_co2):
-            return
+            if self._zone_state_matches(want_mode, want_co2):
+                if not ok:
+                    _LOGGER.info(
+                        "set_zone: send returned False but state matches "
+                        "(task timeout, change applied) for %s",
+                        self._guid,
+                    )
+                return
 
-        # Cloud didn't apply — retry once.
-        _LOGGER.warning(
-            "target_co2=%s did not apply (cloud reports %s) for %s — "
-            "retrying once",
-            target_co2,
-            current,
+            cur_mode = self._data.get("zone_mode")
+            cur_co2 = self._data.get("target_co2")
+
+            if attempt == 1:
+                _LOGGER.warning(
+                    "set_zone: state mismatch after attempt 1 "
+                    "(want mode=%s co2=%s, cloud mode=%s co2=%s) for %s — "
+                    "retrying once",
+                    want_mode,
+                    want_co2,
+                    cur_mode,
+                    cur_co2,
+                    self._guid,
+                )
+
+        cur_mode = self._data.get("zone_mode")
+        cur_co2 = self._data.get("target_co2")
+        _LOGGER.error(
+            "set_zone: state still mismatched after retry "
+            "(want mode=%s co2=%s, cloud mode=%s co2=%s) for %s",
+            want_mode,
+            want_co2,
+            cur_mode,
+            cur_co2,
             self._guid,
         )
-        ok = await self.hass.async_add_executor_job(
-            self._apply_zone_sync, mode, target_co2
-        )
-        await self.coordinator.async_refresh()
-
-        if not ok:
-            _LOGGER.warning(
-                "set_zone retry failed (mode=%s, target_co2=%s) for %s",
-                mode,
-                target_co2,
-                self._guid,
-            )
-            return
-
-        if not self.coordinator.last_update_success:
-            return
-
-        current = self._data.get("target_co2")
-        if current is not None and int(current) != int(target_co2):
-            _LOGGER.error(
-                "target_co2=%s still did not apply after retry "
-                "(cloud reports %s) for %s",
-                target_co2,
-                current,
-                self._guid,
-            )
 
     async def async_apply_set_breezer(
         self,
@@ -327,7 +324,12 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         speed_min_set: int | None = None,
         speed_max_set: int | None = None,
     ) -> None:
-        """Apply breezer settings. Missing fields fall back to last poll."""
+        """Apply breezer settings. Missing fields fall back to last poll.
+
+        Same verification strategy as set_zone: check actual state
+        after refresh, retry once on mismatch. `send()` return value
+        is informational only.
+        """
         data = self._data
 
         changes: dict[str, Any] = {
@@ -373,16 +375,43 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             "gate" in changes and changes["gate"] != data.get("gate")
         )
 
-        ok = await self.hass.async_add_executor_job(
-            self._apply_changes_sync, gate_changed, changes
-        )
-        if not ok:
-            _LOGGER.warning(
-                "set_breezer failed (changes=%s) for %s",
-                changes,
-                self._guid,
+        for attempt in (1, 2):
+            ok = await self.hass.async_add_executor_job(
+                self._apply_changes_sync, gate_changed, changes
             )
-        await self.coordinator.async_request_refresh()
+            await self.coordinator.async_refresh()
+
+            if not self.coordinator.last_update_success:
+                _LOGGER.warning(
+                    "set_breezer attempt %d: refresh failed for %s",
+                    attempt,
+                    self._guid,
+                )
+                return
+
+            if self._breezer_state_matches(changes):
+                if not ok:
+                    _LOGGER.info(
+                        "set_breezer: send returned False but state matches "
+                        "(task timeout, change applied) for %s",
+                        self._guid,
+                    )
+                return
+
+            if attempt == 1:
+                _LOGGER.warning(
+                    "set_breezer: state mismatch after attempt 1 "
+                    "(changes=%s) for %s — retrying once",
+                    changes,
+                    self._guid,
+                )
+
+        _LOGGER.error(
+            "set_breezer: state still mismatched after retry "
+            "(changes=%s) for %s",
+            changes,
+            self._guid,
+        )
 
     async def async_apply_force_refresh(self) -> None:
         """Re-poll the cloud. Updates target, its zone, and all siblings."""
@@ -398,8 +427,43 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             self.coordinator.last_update_success,
         )
 
+    # --- State verification ---------------------------------------------
+    def _zone_state_matches(
+        self, want_mode: str | None, want_co2: int | None
+    ) -> bool:
+        data = self._data
+        if want_mode is not None and data.get("zone_mode") != want_mode:
+            return False
+        if want_co2 is not None:
+            cur_co2 = data.get("target_co2")
+            if cur_co2 is None:
+                return False
+            try:
+                if int(round(float(cur_co2))) != int(round(float(want_co2))):
+                    return False
+            except (TypeError, ValueError):
+                if cur_co2 != want_co2:
+                    return False
+        return True
+
+    def _breezer_state_matches(self, changes: dict[str, Any]) -> bool:
+        data = self._data
+        for key, want in changes.items():
+            cur = data.get(key)
+            if cur == want:
+                continue
+            try:
+                if int(round(float(cur))) == int(round(float(want))):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            return False
+        return True
+
     # --- Low-level send helpers -----------------------------------------
-    def _apply_zone_sync(self, mode: str, target_co2: int | None) -> bool:
+    def _apply_zone_sync(
+        self, mode: str, target_co2: int | None
+    ) -> bool:
         device = self.coordinator.get_device(self._guid)
         if device is None or getattr(device, "zone", None) is None:
             _LOGGER.debug(
@@ -433,6 +497,12 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     async def _apply_changes(
         self, *, require_manual_zone: bool = False, **changes: Any
     ) -> None:
+        """Low-level path for standard climate commands (fan_mode,
+        swing_mode, set_temperature, turn_on/off). No verification
+        or retry — these are called by HA core and any retry is
+        handled by the user repeating the action. Only entity service
+        handlers (`async_apply_set_zone`, `async_apply_set_breezer`)
+        implement the verify-and-retry pattern."""
         ok = await self.hass.async_add_executor_job(
             self._apply_changes_sync, require_manual_zone, changes
         )

@@ -50,8 +50,6 @@ async def async_setup_entry(
     ]
     async_add_entities(entities)
 
-    # Entity services: HA validates that the target entity is owned by
-    # this platform before invoking the handler — no manual lookup needed.
     platform = async_get_current_platform()
     platform.async_register_entity_service(
         "set_zone",
@@ -79,8 +77,9 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     """Climate entity backed by a Tion Breezer."""
 
     _attr_has_entity_name = True
-    _attr_name = None  # entity name = device name
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_name = None
+    # Native-unit API (HA 2025+): replaces _attr_temperature_unit.
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
         | ClimateEntityFeature.FAN_MODE
@@ -118,13 +117,15 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     def max_temp(self) -> float:
         return float(self._data.get("t_max") or 30)
 
+    # Native-unit API (HA 2025+): replaces target_temperature.
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         value = self._data.get("t_set")
         return float(value) if value is not None else None
 
+    # Native-unit API (HA 2025+): replaces current_temperature.
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         value = self._data.get("t_in")
         return float(value) if value is not None else None
 

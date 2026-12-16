@@ -142,7 +142,11 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
 
     @property
     def native_current_temperature(self) -> float | None:
-        value = self._data.get("t_in")
+        # Exhaust temperature (`t_out`) is the air actually delivered
+        # into the room — this is what the user "feels" as current
+        # climate temperature. `t_in` (intake) is exposed separately
+        # as `sensor.<prefix>_temperature_in`.
+        value = self._data.get("t_out")
         return float(value) if value is not None else None
 
     # --- HVAC mode -------------------------------------------------------
@@ -372,9 +376,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             if speed_max_set is None:
                 speed_max_set = 0
 
-        # Build partial `changes` — only fields user asked to modify
-        # (plus turn-off auto-fill). These get setattr'd on the device
-        # before send() AND are the fields verified afterwards.
+        # Build partial `changes` — only fields user asked to modify.
         changes: dict[str, Any] = {}
         if speed is not None:
             changes["speed"] = speed
@@ -490,13 +492,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         return True
 
     def _breezer_state_matches(self, changes: dict[str, Any]) -> bool:
-        """Check only the fields the user actually asked to change.
-
-        Fields not in `changes` are intentionally ignored — in auto mode
-        the cloud recalculates `speed` from CO₂ and unrelated fields may
-        drift as a side effect (e.g. clamping speed to a lowered
-        `speed_max_set`). Such drift is not a failure.
-        """
+        """Check only the fields the user actually asked to change."""
         data = self._data
         for key, want in changes.items():
             cur = data.get(key)

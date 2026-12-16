@@ -31,5 +31,55 @@
         }
       }
     }
+  },
+  "services": {
+    "set_zone": {
+      "name": "Set zone",
+      "description": "Configure the zone attached to a Tion breezer.",
+      "fields": {
+        "mode": {
+          "name": "Mode",
+          "description": "Zone mode: auto or manual."
+        },
+        "target_co2": {
+          "name": "Target CO2",
+          "description": "Target CO2 level in ppm."
+        }
+      }
+    },
+    "set_breezer": {
+      "name": "Set breezer",
+      "description": "Configure a Tion breezer.",
+      "fields": {
+        "speed": {
+          "name": "Speed",
+          "description": "Fan speed (0 = off, 1..6 = on)."
+        },
+        "t_set": {
+          "name": "Target temperature",
+          "description": "Target temperature in degrees Celsius."
+        },
+        "heater_enabled": {
+          "name": "Heater",
+          "description": "Turn the heater on or off."
+        },
+        "gate": {
+          "name": "Gate",
+          "description": "Air intake gate: 0=indoor, 1=mixed, 2=outdoor."
+        },
+        "speed_min_set": {
+          "name": "Min speed (auto)",
+          "description": "Minimum fan speed in auto mode."
+        },
+        "speed_max_set": {
+          "name": "Max speed (auto)",
+          "description": "Maximum fan speed in auto mode."
+        }
+      }
+    },
+    "force_refresh": {
+      "name": "Force refresh",
+      "description": "Re-poll the cloud for the target breezer, its zone, and sibling devices."
+    }
   }
 }

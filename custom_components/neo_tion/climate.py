@@ -31,7 +31,8 @@ SWING_MODES = ["indoor", "mixed", "outdoor"]
 GATE_TO_SWING = {0: "indoor", 1: "mixed", 2: "outdoor"}
 SWING_TO_GATE = {v: k for k, v in GATE_TO_SWING.items()}
 
-ZONE_MODES = ["off", "on", "auto"]
+# Zone.mode is "auto" | "manual" per the `tion` spec.
+ZONE_MODES = ["auto", "manual"]
 
 
 async def async_setup_entry(
@@ -49,21 +50,44 @@ async def async_setup_entry(
     async_add_entities(entities)
 
     platform = async_get_current_platform()
+
+    # set_zone: mutate the Zone attached to the target breezer.
     platform.async_register_entity_service(
         "set_zone",
-        {vol.Required("mode"): vol.In(ZONE_MODES)},
+        {
+            vol.Optional("mode"): vol.Maybe(vol.In(ZONE_MODES)),
+            vol.Optional("target_co2"): vol.Maybe(
+                vol.All(vol.Coerce(int), vol.Range(min=400, max=2000))
+            ),
+        },
         "async_apply_set_zone",
     )
+
+    # set_breezer: mutate the Breezer itself.
     platform.async_register_entity_service(
-        "set_heat",
-        {vol.Required("enabled"): cv.boolean},
-        "async_apply_set_heat",
+        "set_breezer",
+        {
+            vol.Optional("speed"): vol.Maybe(
+                vol.All(vol.Coerce(int), vol.Range(min=0, max=6))
+            ),
+            vol.Optional("t_set"): vol.Maybe(
+                vol.All(vol.Coerce(int), vol.Range(min=10, max=30))
+            ),
+            vol.Optional("heater_enabled"): vol.Maybe(cv.boolean),
+            vol.Optional("gate"): vol.Maybe(
+                vol.All(vol.Coerce(int), vol.In([0, 1, 2]))
+            ),
+            vol.Optional("speed_min_set"): vol.Maybe(
+                vol.All(vol.Coerce(int), vol.Range(min=1, max=6))
+            ),
+            vol.Optional("speed_max_set"): vol.Maybe(
+                vol.All(vol.Coerce(int), vol.Range(min=1, max=6))
+            ),
+        },
+        "async_apply_set_breezer",
     )
-    platform.async_register_entity_service(
-        "set_swing",
-        {vol.Required("swing_mode"): vol.In(SWING_MODES)},
-        "async_apply_set_swing",
-    )
+
+    # force_refresh: full cloud re-poll.
     platform.async_register_entity_service(
         "force_refresh",
         {},
@@ -168,6 +192,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             "speed_min_set": self._data.get("speed_min_set"),
             "speed_max_set": self._data.get("speed_max_set"),
             "zone_mode": self._data.get("zone_mode"),
+            "target_co2": self._data.get("target_co2"),
             "filter_need_replace": self._data.get("filter_need_replace"),
         }
 
@@ -212,51 +237,163 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         await self._apply_changes(speed=0)
 
     # --- Entity service handlers ----------------------------------------
-    async def async_apply_set_zone(self, mode: str) -> None:
-        if mode == "off":
-            await self.async_turn_off()
-        elif mode == "on":
-            await self.async_turn_on()
-        elif mode == "auto":
-            await self._apply_zone_mode("auto")
+    async def async_apply_set_zone(
+        self,
+        mode: str | None = None,
+        target_co2: int | None = None,
+    ) -> None:
+        """Apply zone settings. Missing fields fall back to last poll.
 
-    async def async_apply_set_heat(self, enabled: bool) -> None:
-        await self._apply_changes(heater_enabled=bool(enabled))
+        Full payload is always sent: `Zone.send()` pushes both `mode`
+        and `target_co2`, so we resolve the unspecified one from the
+        coordinator's cache to avoid clobbering it with stale values.
+        """
+        data = self._data
 
-    async def async_apply_set_swing(self, swing_mode: str) -> None:
-        await self.async_set_swing_mode(swing_mode)
+        if mode is None:
+            mode = data.get("zone_mode")
+        if target_co2 is None:
+            target_co2 = data.get("target_co2")
 
-    async def async_apply_force_refresh(self) -> None:
-        await self.coordinator.async_request_refresh()
+        if mode is None:
+            _LOGGER.warning(
+                "set_zone: no mode specified and no cached zone_mode "
+                "for %s — nothing to send",
+                self._guid,
+            )
+            return
 
-    # --- Low-level send helpers -----------------------------------------
-    async def _apply_zone_mode(self, mode: str) -> None:
         ok = await self.hass.async_add_executor_job(
-            self._apply_zone_sync, mode
+            self._apply_zone_sync, mode, target_co2
         )
         if not ok:
             _LOGGER.warning(
-                "Failed to set zone mode=%s for %s", mode, self._guid
+                "set_zone failed (mode=%s, target_co2=%s) for %s",
+                mode,
+                target_co2,
+                self._guid,
             )
         await self.coordinator.async_request_refresh()
 
-    def _apply_zone_sync(self, mode: str) -> bool:
+    async def async_apply_set_breezer(
+        self,
+        speed: int | None = None,
+        t_set: int | None = None,
+        heater_enabled: bool | None = None,
+        gate: int | None = None,
+        speed_min_set: int | None = None,
+        speed_max_set: int | None = None,
+    ) -> None:
+        """Apply breezer settings. Missing fields fall back to last poll.
+
+        `Breezer.send()` always builds a payload from current object
+        attributes — so we materialise a complete `changes` dict from
+        the coordinator cache and apply every field in one batched send.
+        """
+        data = self._data
+
+        changes: dict[str, Any] = {
+            "speed": speed if speed is not None else data.get("speed"),
+            "t_set": t_set if t_set is not None else data.get("t_set"),
+            "heater_enabled": (
+                heater_enabled
+                if heater_enabled is not None
+                else data.get("heater_enabled")
+            ),
+            "gate": gate if gate is not None else data.get("gate"),
+            "speed_min_set": (
+                speed_min_set
+                if speed_min_set is not None
+                else data.get("speed_min_set")
+            ),
+            "speed_max_set": (
+                speed_max_set
+                if speed_max_set is not None
+                else data.get("speed_max_set")
+            ),
+        }
+        # Drop fields that we could not resolve (None from coordinator too).
+        changes = {k: v for k, v in changes.items() if v is not None}
+
+        if not changes:
+            _LOGGER.warning(
+                "set_breezer: no parameters resolved for %s — nothing to send",
+                self._guid,
+            )
+            return
+
+        # Validate against device speed_limit before hitting the cloud.
+        limit = int(data.get("speed_limit") or 6)
+        if "speed" in changes and changes["speed"] > limit:
+            _LOGGER.warning(
+                "set_breezer: speed %s exceeds device limit %s for %s",
+                changes["speed"],
+                limit,
+                self._guid,
+            )
+            return
+
+        # Gate change requires the owning zone to be in manual mode.
+        gate_changed = (
+            "gate" in changes and changes["gate"] != data.get("gate")
+        )
+
+        ok = await self.hass.async_add_executor_job(
+            self._apply_changes_sync, gate_changed, changes
+        )
+        if not ok:
+            _LOGGER.warning(
+                "set_breezer failed (changes=%s) for %s",
+                changes,
+                self._guid,
+            )
+        await self.coordinator.async_request_refresh()
+
+    async def async_apply_force_refresh(self) -> None:
+        """Re-poll the cloud. Updates target, its zone, and all siblings."""
+        _LOGGER.debug(
+            "CLOUD REQUEST: force_refresh for %s "
+            "(target + zone + sibling devices)",
+            self._guid,
+        )
+        # `async_refresh` runs an immediate `get_data(force=True)` inside
+        # the coordinator, then reloads every device — target, its zone
+        # and all breezers assigned to that zone are included.
+        await self.coordinator.async_refresh()
+        _LOGGER.debug(
+            "CLOUD RESPONSE: force_refresh for %s -> success=%s",
+            self._guid,
+            self.coordinator.last_update_success,
+        )
+
+    # --- Low-level send helpers -----------------------------------------
+    def _apply_zone_sync(
+        self,
+        mode: str,
+        target_co2: int | None,
+    ) -> bool:
         device = self.coordinator.get_device(self._guid)
         if device is None or getattr(device, "zone", None) is None:
             _LOGGER.debug(
-                "Zone unavailable for %s — cannot set mode=%s",
+                "set_zone: %s has no attached zone — cannot apply",
                 self._guid,
-                mode,
             )
             return False
         try:
             _LOGGER.debug(
-                "CLOUD REQUEST: zone.send(mode=%s) for %s", mode, self._guid
+                "CLOUD REQUEST: zone.send(mode=%s, target_co2=%s) for %s",
+                mode,
+                target_co2,
+                self._guid,
             )
             device.zone.mode = mode
+            if target_co2 is not None:
+                device.zone.target_co2 = target_co2
             ok = bool(device.zone.send())
             _LOGGER.debug(
-                "CLOUD RESPONSE: zone.send() for %s -> %s", self._guid, ok
+                "CLOUD RESPONSE: zone.send() for %s -> %s",
+                self._guid,
+                ok,
             )
             return ok
         except Exception as err:  # noqa: BLE001
@@ -271,7 +408,9 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         )
         if not ok:
             _LOGGER.warning(
-                "Failed to apply changes to %s: %s", self._guid, changes
+                "Failed to apply changes to %s: %s",
+                self._guid,
+                changes,
             )
         await self.coordinator.async_request_refresh()
 
@@ -348,7 +487,9 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             _LOGGER.error("Device send raised for %s: %s", self._guid, err)
             return False
         _LOGGER.debug(
-            "CLOUD RESPONSE: breezer.send() for %s -> %s", self._guid, ok
+            "CLOUD RESPONSE: breezer.send() for %s -> %s",
+            self._guid,
+            ok,
         )
 
         if ok and "speed" in changes:

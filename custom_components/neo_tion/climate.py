@@ -248,13 +248,29 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         we refresh and compare against the desired state; a single retry
         is attempted on mismatch, regardless of what `send()` returned.
         """
-        data = self._data
-        if mode is None:
-            mode = data.get("zone_mode")
-        if target_co2 is None:
-            target_co2 = data.get("target_co2")
+        # --- Action summary (single line, before any cloud traffic) -----
+        raw_params = {"mode": mode, "target_co2": target_co2}
 
-        if mode is None:
+        data = self._data
+        resolved_mode = mode if mode is not None else data.get("zone_mode")
+        resolved_co2 = (
+            int(target_co2)
+            if target_co2 is not None
+            else data.get("target_co2")
+        )
+        resolved = {
+            "mode": resolved_mode,
+            "target_co2": resolved_co2,
+        }
+
+        _LOGGER.debug(
+            "ACTION set_zone for %s: raw=%s resolved=%s",
+            self._guid,
+            raw_params,
+            resolved,
+        )
+
+        if resolved_mode is None:
             _LOGGER.warning(
                 "set_zone: no mode specified and no cached zone_mode "
                 "for %s — nothing to send",
@@ -262,8 +278,10 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             )
             return
 
-        want_mode = mode
-        want_co2 = int(target_co2) if target_co2 is not None else None
+        want_mode = resolved_mode
+        want_co2 = (
+            int(resolved_co2) if resolved_co2 is not None else None
+        )
 
         for attempt in (1, 2):
             ok = await self.hass.async_add_executor_job(
@@ -330,6 +348,16 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         after refresh, retry once on mismatch. `send()` return value
         is informational only.
         """
+        # --- Action summary (single line, before any cloud traffic) -----
+        raw_params = {
+            "speed": speed,
+            "t_set": t_set,
+            "heater_enabled": heater_enabled,
+            "gate": gate,
+            "speed_min_set": speed_min_set,
+            "speed_max_set": speed_max_set,
+        }
+
         data = self._data
 
         changes: dict[str, Any] = {
@@ -353,6 +381,13 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             ),
         }
         changes = {k: v for k, v in changes.items() if v is not None}
+
+        _LOGGER.debug(
+            "ACTION set_breezer for %s: raw=%s resolved=%s",
+            self._guid,
+            raw_params,
+            changes,
+        )
 
         if not changes:
             _LOGGER.warning(

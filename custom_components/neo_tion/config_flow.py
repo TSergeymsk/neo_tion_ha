@@ -4,11 +4,12 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import requests
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
-from tion import TionApi, TionException
+from tion import TionApi
 
 from .const import (
     CONF_EMAIL,
@@ -45,7 +46,16 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 
 
 async def _validate_credentials(hass, email: str, password: str) -> None:
-    """Validate credentials against the Tion cloud."""
+    """Validate credentials against the Tion cloud.
+
+    The `tion` library does not expose a dedicated exception class:
+    - HTTP/network failures raise `requests.exceptions.RequestException`;
+    - explicit cloud rejections (401 after token refresh) are surfaced
+      as a `False` return value from `get_data()`.
+    Both cases are reported as `_CannotConnect` because they cannot be
+    distinguished from the outside; `InvalidAuth` is left unused as a
+    hook for future library versions.
+    """
 
     def _sync() -> None:
         try:
@@ -55,10 +65,19 @@ async def _validate_credentials(hass, email: str, password: str) -> None:
                 auth_fname=None,
                 min_update_interval_sec=10,
             )
-        except TionException as err:
-            raise _InvalidAuth(str(err)) from err
+        except requests.exceptions.RequestException as err:
+            raise _CannotConnect(str(err)) from err
+        except Exception as err:  # unexpected library failure
+            raise _CannotConnect(str(err)) from err
 
-        if not api.get_data(force=True):
+        try:
+            ok = api.get_data(force=True)
+        except requests.exceptions.RequestException as err:
+            raise _CannotConnect(str(err)) from err
+        except Exception as err:
+            raise _CannotConnect(str(err)) from err
+
+        if not ok:
             raise _CannotConnect("Failed to fetch data from cloud")
 
         if not api.get_devices():
@@ -136,8 +155,6 @@ class NeoTionOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
-        # Show the currently-effective value:
-        # options override data override default.
         current = self.config_entry.options.get(
             CONF_SCAN_INTERVAL,
             self.config_entry.data.get(

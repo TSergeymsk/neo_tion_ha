@@ -5,6 +5,7 @@ import logging
 from datetime import timedelta
 from typing import Any
 
+import requests
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -12,7 +13,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
-from tion import Breezer, MagicAir, TionApi, TionException
+from tion import Breezer, MagicAir, TionApi
 
 from .const import (
     CONF_EMAIL,
@@ -96,9 +97,9 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         try:
             return await self.hass.async_add_executor_job(self._fetch_data_sync)
-        except TionException as err:
+        except requests.exceptions.RequestException as err:
             self.last_error = str(err)
-            raise ConfigEntryAuthFailed(str(err)) from err
+            raise UpdateFailed(str(err)) from err
         except UpdateFailed as err:
             self.last_error = str(err)
             raise

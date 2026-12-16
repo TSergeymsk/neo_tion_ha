@@ -31,8 +31,6 @@ SWING_MODES = ["indoor", "mixed", "outdoor"]
 GATE_TO_SWING = {0: "indoor", 1: "mixed", 2: "outdoor"}
 SWING_TO_GATE = {v: k for k, v in GATE_TO_SWING.items()}
 
-# Public service contract: "on"/"off" act on the device speed,
-# "auto" switches the owning zone into auto mode.
 ZONE_MODES = ["off", "on", "auto"]
 
 
@@ -78,7 +76,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
 
     _attr_has_entity_name = True
     _attr_name = None
-    # Native-unit API (HA 2025+): replaces _attr_temperature_unit.
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
@@ -117,13 +114,11 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     def max_temp(self) -> float:
         return float(self._data.get("t_max") or 30)
 
-    # Native-unit API (HA 2025+): replaces target_temperature.
     @property
     def native_target_temperature(self) -> float | None:
         value = self._data.get("t_set")
         return float(value) if value is not None else None
 
-    # Native-unit API (HA 2025+): replaces current_temperature.
     @property
     def native_current_temperature(self) -> float | None:
         value = self._data.get("t_in")
@@ -236,7 +231,9 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
 
     # --- Low-level send helpers -----------------------------------------
     async def _apply_zone_mode(self, mode: str) -> None:
-        ok = await self.hass.async_add_executor_job(self._apply_zone_sync, mode)
+        ok = await self.hass.async_add_executor_job(
+            self._apply_zone_sync, mode
+        )
         if not ok:
             _LOGGER.warning(
                 "Failed to set zone mode=%s for %s", mode, self._guid
@@ -246,10 +243,22 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     def _apply_zone_sync(self, mode: str) -> bool:
         device = self.coordinator.get_device(self._guid)
         if device is None or getattr(device, "zone", None) is None:
+            _LOGGER.debug(
+                "Zone unavailable for %s — cannot set mode=%s",
+                self._guid,
+                mode,
+            )
             return False
         try:
+            _LOGGER.debug(
+                "CLOUD REQUEST: zone.send(mode=%s) for %s", mode, self._guid
+            )
             device.zone.mode = mode
-            return bool(device.zone.send())
+            ok = bool(device.zone.send())
+            _LOGGER.debug(
+                "CLOUD RESPONSE: zone.send() for %s -> %s", self._guid, ok
+            )
+            return ok
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("Zone send raised for %s: %s", self._guid, err)
             return False
@@ -271,14 +280,29 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     ) -> bool:
         device = self.coordinator.get_device(self._guid)
         if device is None:
+            _LOGGER.debug(
+                "Device %s not found in coordinator — skipping send",
+                self._guid,
+            )
             return False
 
         # 1. Zone must be manual before a gate change (tion spec).
         if require_manual_zone and getattr(device, "zone", None) is not None:
             try:
                 if device.zone.mode != "manual":
+                    _LOGGER.debug(
+                        "CLOUD REQUEST: zone.send(mode='manual') for %s "
+                        "before gate change",
+                        self._guid,
+                    )
                     device.zone.mode = "manual"
-                    if not device.zone.send():
+                    zone_ok = bool(device.zone.send())
+                    _LOGGER.debug(
+                        "CLOUD RESPONSE: zone.send() for %s -> %s",
+                        self._guid,
+                        zone_ok,
+                    )
+                    if not zone_ok:
                         _LOGGER.warning(
                             "Zone switch failed before gate change for %s",
                             self._guid,
@@ -291,15 +315,21 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
                 return False
 
         # 2. Mutate attributes. is_on is read-only — never write it.
+        applied: dict[str, Any] = {}
         for key, value in changes.items():
             if key == "is_on":
                 _LOGGER.debug("Skipping is_on write — it is read-only")
                 continue
             if not hasattr(device, key):
-                _LOGGER.debug("Breezer has no attribute %s; skipping", key)
+                _LOGGER.debug(
+                    "Breezer %s has no attribute %s; skipping",
+                    self._guid,
+                    key,
+                )
                 continue
             try:
                 setattr(device, key, value)
+                applied[key] = value
             except AttributeError as err:
                 _LOGGER.error(
                     "Cannot set %s on %s: %s", key, self._guid, err
@@ -307,11 +337,19 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
                 return False
 
         # 3. Single batched send — send() is per-task, not per-attribute.
+        _LOGGER.debug(
+            "CLOUD REQUEST: breezer.send() for %s with changes=%s",
+            self._guid,
+            applied,
+        )
         try:
             ok = bool(device.send())
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("Device send raised for %s: %s", self._guid, err)
             return False
+        _LOGGER.debug(
+            "CLOUD RESPONSE: breezer.send() for %s -> %s", self._guid, ok
+        )
 
         if ok and "speed" in changes:
             self.coordinator.record_last_nonzero_speed(

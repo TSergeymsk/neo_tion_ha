@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -71,12 +72,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     # --- Interval control (called from the options listener) ------------
     @callback
     def set_update_interval(self, seconds: int) -> None:
-        """Apply a new interval without recreating the coordinator.
-
-        seconds == 0 disables periodic polling (update_interval = None).
-        Callers must trigger one refresh afterwards so the new schedule
-        takes effect immediately (see __init__.py options listener).
-        """
+        """Apply a new interval without recreating the coordinator."""
         if seconds > 0:
             self.update_interval = timedelta(seconds=seconds)
         else:
@@ -99,46 +95,95 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return await self.hass.async_add_executor_job(self._fetch_data_sync)
         except requests.exceptions.RequestException as err:
             self.last_error = str(err)
+            _LOGGER.debug("HTTP-level failure during cloud poll: %s", err)
             raise UpdateFailed(str(err)) from err
         except UpdateFailed as err:
             self.last_error = str(err)
             raise
         except Exception as err:
             self.last_error = str(err)
+            _LOGGER.debug("Unexpected failure during cloud poll: %r", err)
             raise UpdateFailed(str(err)) from err
 
     def _fetch_data_sync(self) -> dict[str, dict[str, Any]]:
         if self._api is None:
+            _LOGGER.debug(
+                "Initializing TionApi (email=%s)",
+                self.entry.data[CONF_EMAIL],
+            )
             self._api = _create_tion_api(
                 self.entry.data[CONF_EMAIL],
                 self.entry.data[CONF_PASSWORD],
             )
 
-        if not self._api.get_data(force=True):
+        # --- Cloud request: get_data(force=True) -------------------------
+        _LOGGER.debug("CLOUD REQUEST: get_data(force=True)")
+        started = time.monotonic()
+        ok = self._api.get_data(force=True)
+        elapsed = time.monotonic() - started
+        _LOGGER.debug(
+            "CLOUD RESPONSE: get_data(force=True) -> %s in %.3fs",
+            ok,
+            elapsed,
+        )
+        if not ok:
             raise UpdateFailed("Failed to fetch data from Tion cloud")
 
         result: dict[str, dict[str, Any]] = {}
 
         # --- Breezers ---------------------------------------------------
-        for device in self._api.get_devices(type="breezer"):
+        breezers = self._api.get_devices(type="breezer")
+        _LOGGER.debug(
+            "CLOUD RESPONSE: get_devices(type='breezer') -> %d object(s)",
+            len(breezers),
+        )
+        for device in breezers:
             if not isinstance(device, Breezer):
                 continue
+
             device.load(force=False)
 
             guid = device.guid
             self._devices[guid] = device
 
             zone_mode: str | None = None
+            target_co2: int | None = None
             if device.zone is not None:
                 try:
                     device.zone.load(force=False)
                     zone_mode = device.zone.mode
+                    target_co2 = device.zone.target_co2
                 except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("Zone load failed for %s: %s", guid, err)
+                    _LOGGER.debug(
+                        "Zone load failed for %s: %s", guid, err
+                    )
 
             speed = device.speed or 0
             if speed > 0:
                 self._last_nonzero_speed[guid] = speed
+
+            _LOGGER.debug(
+                "BREEZER %r (%s): "
+                "is_on=%s speed=%s speed_min_set=%s speed_max_set=%s speed_limit=%s "
+                "t_set=%s t_in=%s t_out=%s "
+                "heater_enabled=%s gate=%s "
+                "zone_mode=%s target_co2=%s filter_need_replace=%s",
+                device.name,
+                guid,
+                device.is_on,
+                speed,
+                device.speed_min_set,
+                device.speed_max_set,
+                device.speed_limit,
+                device.t_set,
+                device.t_in,
+                device.t_out,
+                device.heater_enabled,
+                device.gate,
+                zone_mode,
+                target_co2,
+                device.filter_need_replace,
+            )
 
             result[guid] = {
                 "device_type": "breezer",
@@ -152,6 +197,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 "t_out": device.t_out,
                 "filter_need_replace": device.filter_need_replace,
                 "zone_mode": zone_mode,
+                "target_co2": target_co2,
                 "speed_min_set": device.speed_min_set,
                 "speed_max_set": device.speed_max_set,
                 "t_min": device.t_min,
@@ -161,12 +207,28 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             }
 
         # --- MagicAir sensors ------------------------------------------
-        for device in self._api.get_devices(type="co2"):
+        magicairs = self._api.get_devices(type="co2")
+        _LOGGER.debug(
+            "CLOUD RESPONSE: get_devices(type='co2') -> %d object(s)",
+            len(magicairs),
+        )
+        for device in magicairs:
             if not isinstance(device, MagicAir):
                 continue
+
             device.load(force=False)
             guid = device.guid
             self._devices[guid] = device
+
+            _LOGGER.debug(
+                "MAGICAIR %r (%s): co2=%s temperature=%s humidity=%s",
+                device.name,
+                guid,
+                device.co2,
+                device.temperature,
+                device.humidity,
+            )
+
             result[guid] = {
                 "device_type": "magicair",
                 "name": device.name,
@@ -174,6 +236,13 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 "temperature": device.temperature,
                 "humidity": device.humidity,
             }
+
+        _LOGGER.debug(
+            "Cloud poll complete: %d device(s) total (%d breezer, %d MagicAir)",
+            len(result),
+            len(breezers),
+            len(magicairs),
+        )
 
         self.last_error = None
         return result

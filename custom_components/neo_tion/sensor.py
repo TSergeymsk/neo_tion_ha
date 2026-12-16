@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -24,11 +24,100 @@ from .coordinator import NeoTionCoordinator
 class SensorSpec:
     key: str
     name: str
-    unit: str
-    device_class: SensorDeviceClass | None
-    state_class: SensorStateClass | None
+    unit: str | None = None
+    device_class: SensorDeviceClass | None = None
+    state_class: SensorStateClass | None = None
     icon: str | None = None
+    options: list[str] | None = None
+    value_fn: Callable[[dict[str, Any]], Any] | None = None
 
+
+def _heater_state(data: dict[str, Any]) -> str | None:
+    """Map bool heater_enabled -> enum 'on'/'off'."""
+    value = data.get("heater_enabled")
+    if value is None:
+        return None
+    return "on" if value else "off"
+
+
+def _swing_mode(data: dict[str, Any]) -> str | None:
+    """Map int gate -> enum 'indoor'/'mixed'/'outdoor'."""
+    value = data.get("gate")
+    return {0: "indoor", 1: "mixed", 2: "outdoor"}.get(value)
+
+
+BREEZER_SENSORS: tuple[SensorSpec, ...] = (
+    SensorSpec(
+        key="speed_min_set",
+        name="Fan speed min",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:fan-plus",
+    ),
+    SensorSpec(
+        key="speed",
+        name="Fan speed current",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:fan",
+    ),
+    SensorSpec(
+        key="speed_max_set",
+        name="Fan speed max",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:fan-plus",
+    ),
+    SensorSpec(
+        key="zone_mode",
+        name="Mode",
+        device_class=SensorDeviceClass.ENUM,
+        options=["auto", "manual"],
+        icon="mdi:cog",
+    ),
+    SensorSpec(
+        key="heater_enabled",
+        name="Heater state",
+        device_class=SensorDeviceClass.ENUM,
+        options=["on", "off"],
+        icon="mdi:radiator",
+        value_fn=_heater_state,
+    ),
+    SensorSpec(
+        key="gate",
+        name="Swing mode",
+        device_class=SensorDeviceClass.ENUM,
+        options=["indoor", "mixed", "outdoor"],
+        icon="mdi:swap-horizontal",
+        value_fn=_swing_mode,
+    ),
+    SensorSpec(
+        key="target_co2",
+        name="Target CO2",
+        unit="ppm",
+        device_class=SensorDeviceClass.CO2,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:molecule-co2",
+    ),
+    SensorSpec(
+        key="t_set",
+        name="Target temperature",
+        unit=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorSpec(
+        key="t_in",
+        name="Temperature in",
+        unit=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorSpec(
+        key="t_out",
+        name="Temperature out",
+        unit=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+)
 
 MAGICAIR_SENSORS: tuple[SensorSpec, ...] = (
     SensorSpec(
@@ -51,16 +140,6 @@ MAGICAIR_SENSORS: tuple[SensorSpec, ...] = (
         name="Humidity",
         unit=PERCENTAGE,
         device_class=SensorDeviceClass.HUMIDITY,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-)
-
-BREEZER_SENSORS: tuple[SensorSpec, ...] = (
-    SensorSpec(
-        key="t_out",
-        name="Exhaust temperature",
-        unit=UnitOfTemperature.CELSIUS,
-        device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
     ),
 )
@@ -102,13 +181,16 @@ class NeoTionSensor(CoordinatorEntity[NeoTionCoordinator], SensorEntity):
         self._spec = spec
         self._attr_unique_id = f"{DOMAIN}_{guid}_{spec.key}"
         self._attr_name = spec.name
-        self._attr_native_unit_of_measurement = spec.unit
+        if spec.unit is not None:
+            self._attr_native_unit_of_measurement = spec.unit
         if spec.device_class is not None:
             self._attr_device_class = spec.device_class
         if spec.state_class is not None:
             self._attr_state_class = spec.state_class
         if spec.icon is not None:
             self._attr_icon = spec.icon
+        if spec.options is not None:
+            self._attr_options = spec.options
 
     @property
     def _data(self) -> dict[str, Any]:
@@ -128,4 +210,6 @@ class NeoTionSensor(CoordinatorEntity[NeoTionCoordinator], SensorEntity):
 
     @property
     def native_value(self) -> Any:
+        if self._spec.value_fn is not None:
+            return self._spec.value_fn(self._data)
         return self._data.get(self._spec.key)

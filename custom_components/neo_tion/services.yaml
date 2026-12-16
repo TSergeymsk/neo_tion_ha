@@ -10,7 +10,9 @@ set_zone:
   fields:
     mode:
       name: Mode
-      description: Zone mode. "auto" targets the configured CO2 level, "manual" leaves it user-driven.
+      description: >-
+        Zone mode. "auto" targets the configured CO2 level, "manual"
+        leaves it user-driven.
       selector:
         select:
           options:

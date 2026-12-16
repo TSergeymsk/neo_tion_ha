@@ -75,11 +75,13 @@ async def async_setup_entry(
             vol.Optional("gate"): vol.Maybe(
                 vol.All(vol.Coerce(int), vol.In([0, 1, 2]))
             ),
+            # min=0: auto mode may fully stop the fan when CO2 target is met.
             vol.Optional("speed_min_set"): vol.Maybe(
-                vol.All(vol.Coerce(int), vol.Range(min=1, max=6))
+                vol.All(vol.Coerce(int), vol.Range(min=0, max=6))
             ),
+            # min=0: same reason; 0 also lets "turn off" disable auto control.
             vol.Optional("speed_max_set"): vol.Maybe(
-                vol.All(vol.Coerce(int), vol.Range(min=1, max=6))
+                vol.All(vol.Coerce(int), vol.Range(min=0, max=6))
             ),
         },
         "async_apply_set_breezer",
@@ -231,7 +233,18 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         await self._apply_changes(speed=speed)
 
     async def async_turn_off(self) -> None:
-        await self._apply_changes(speed=0)
+        """Turn the device off completely.
+
+        Sets speed=0 AND min/max=0 so that the cloud's auto-mode
+        algorithm cannot bring the fan back up. Without zeroing
+        min/max, an "off" breezer in an auto zone can be restarted
+        by the cloud when the CO2 target is exceeded.
+        """
+        await self._apply_changes(
+            speed=0,
+            speed_min_set=0,
+            speed_max_set=0,
+        )
 
     # --- Entity service handlers ----------------------------------------
     async def async_apply_set_zone(
@@ -248,7 +261,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         we refresh and compare against the desired state; a single retry
         is attempted on mismatch, regardless of what `send()` returned.
         """
-        # --- Action summary (single line, before any cloud traffic) -----
         raw_params = {"mode": mode, "target_co2": target_co2}
 
         data = self._data
@@ -344,11 +356,13 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     ) -> None:
         """Apply breezer settings. Missing fields fall back to last poll.
 
-        Same verification strategy as set_zone: check actual state
-        after refresh, retry once on mismatch. `send()` return value
-        is informational only.
+        Turning off via explicit `speed=0` also zeros `speed_min_set`
+        and `speed_max_set` **unless** they were passed explicitly in
+        the same call. This matches `async_turn_off` and prevents the
+        cloud from restarting the fan in auto mode.
         """
-        # --- Action summary (single line, before any cloud traffic) -----
+        # Snapshot raw params BEFORE any mutation — this is what the
+        # user (or automation) sent, and it's what we log as `raw=`.
         raw_params = {
             "speed": speed,
             "t_set": t_set,
@@ -357,6 +371,13 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             "speed_min_set": speed_min_set,
             "speed_max_set": speed_max_set,
         }
+
+        # Explicit speed=0 = "turn off": zero min/max if not passed explicitly.
+        if speed is not None and speed == 0:
+            if speed_min_set is None:
+                speed_min_set = 0
+            if speed_max_set is None:
+                speed_max_set = 0
 
         data = self._data
 

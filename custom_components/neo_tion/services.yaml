@@ -34,7 +34,9 @@ set_breezer:
   name: Set breezer
   description: >-
     Configure the Tion breezer itself. Missing fields fall back to the
-    last polled value from the cloud.
+    last polled value from the cloud. Setting speed=0 turns the device
+    off and also zeroes speed_min_set/speed_max_set unless they are
+    passed explicitly in the same call.
   target:
     entity:
       integration: neo_tion
@@ -42,7 +44,9 @@ set_breezer:
   fields:
     speed:
       name: Speed
-      description: Fan speed. 0 turns the device off, 1..6 turns it on.
+      description: >-
+        Fan speed. 0 turns the device off (and zeroes min/max speed
+        unless specified); 1..6 turns it on.
       selector:
         number:
           min: 0
@@ -76,18 +80,22 @@ set_breezer:
               value: "2"
     speed_min_set:
       name: Min speed (auto)
-      description: Minimum fan speed used in auto mode.
+      description: >-
+        Minimum fan speed used in auto mode. 0 allows the cloud to
+        fully stop the fan when the CO2 target is met.
       selector:
         number:
-          min: 1
+          min: 0
           max: 6
           step: 1
     speed_max_set:
       name: Max speed (auto)
-      description: Maximum fan speed used in auto mode.
+      description: >-
+        Maximum fan speed used in auto mode. 0 disables auto-mode fan
+        speed control completely (cloud will not spin up the fan).
       selector:
         number:
-          min: 1
+          min: 0
           max: 6
           step: 1
 

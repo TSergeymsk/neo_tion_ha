@@ -75,11 +75,9 @@ async def async_setup_entry(
             vol.Optional("gate"): vol.Maybe(
                 vol.All(vol.Coerce(int), vol.In([0, 1, 2]))
             ),
-            # min=0: auto mode may fully stop the fan when CO2 target is met.
             vol.Optional("speed_min_set"): vol.Maybe(
                 vol.All(vol.Coerce(int), vol.Range(min=0, max=6))
             ),
-            # min=0: same reason; 0 also lets "turn off" disable auto control.
             vol.Optional("speed_max_set"): vol.Maybe(
                 vol.All(vol.Coerce(int), vol.Range(min=0, max=6))
             ),
@@ -233,13 +231,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         await self._apply_changes(speed=speed)
 
     async def async_turn_off(self) -> None:
-        """Turn the device off completely.
-
-        Sets speed=0 AND min/max=0 so that the cloud's auto-mode
-        algorithm cannot bring the fan back up. Without zeroing
-        min/max, an "off" breezer in an auto zone can be restarted
-        by the cloud when the CO2 target is exceeded.
-        """
+        """Turn the device off completely."""
         await self._apply_changes(
             speed=0,
             speed_min_set=0,
@@ -254,12 +246,10 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     ) -> None:
         """Apply zone settings. Missing fields fall back to last poll.
 
-        Verification is done by **state**, not by `send()` return value:
-        the cloud can apply a change but `wait_for_task` times out
-        (returns False), and vice versa — `send()` returns True before
-        the cloud has actually applied the change. So after every send
-        we refresh and compare against the desired state; a single retry
-        is attempted on mismatch, regardless of what `send()` returned.
+        Verification is done by **state**, not by `send()` return value.
+        Both zone fields (mode, target_co2) are always sent and always
+        verified — unlike breezer speed in auto mode, zone fields are
+        fully user-controlled and the cloud is expected to honour them.
         """
         raw_params = {"mode": mode, "target_co2": target_co2}
 
@@ -354,15 +344,18 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         speed_min_set: int | None = None,
         speed_max_set: int | None = None,
     ) -> None:
-        """Apply breezer settings. Missing fields fall back to last poll.
+        """Apply breezer settings.
 
-        Turning off via explicit `speed=0` also zeros `speed_min_set`
-        and `speed_max_set` **unless** they were passed explicitly in
-        the same call. This matches `async_turn_off` and prevents the
-        cloud from restarting the fan in auto mode.
+        Only fields **explicitly passed** are setattr'd on the device and
+        verified after refresh. Fields the user did not touch retain their
+        current state and are NOT checked — in auto mode the cloud
+        legitimately recalculates `speed` from CO₂, and a mismatch there
+        is not a failure of this service call.
+
+        Turning off via explicit `speed=0` also zeros `speed_min_set` and
+        `speed_max_set` **unless** they were passed explicitly in the
+        same call.
         """
-        # Snapshot raw params BEFORE any mutation — this is what the
-        # user (or automation) sent, and it's what we log as `raw=`.
         raw_params = {
             "speed": speed,
             "t_set": t_set,
@@ -379,32 +372,25 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             if speed_max_set is None:
                 speed_max_set = 0
 
-        data = self._data
-
-        changes: dict[str, Any] = {
-            "speed": speed if speed is not None else data.get("speed"),
-            "t_set": t_set if t_set is not None else data.get("t_set"),
-            "heater_enabled": (
-                heater_enabled
-                if heater_enabled is not None
-                else data.get("heater_enabled")
-            ),
-            "gate": gate if gate is not None else data.get("gate"),
-            "speed_min_set": (
-                speed_min_set
-                if speed_min_set is not None
-                else data.get("speed_min_set")
-            ),
-            "speed_max_set": (
-                speed_max_set
-                if speed_max_set is not None
-                else data.get("speed_max_set")
-            ),
-        }
-        changes = {k: v for k, v in changes.items() if v is not None}
+        # Build partial `changes` — only fields user asked to modify
+        # (plus turn-off auto-fill). These get setattr'd on the device
+        # before send() AND are the fields verified afterwards.
+        changes: dict[str, Any] = {}
+        if speed is not None:
+            changes["speed"] = speed
+        if t_set is not None:
+            changes["t_set"] = t_set
+        if heater_enabled is not None:
+            changes["heater_enabled"] = heater_enabled
+        if gate is not None:
+            changes["gate"] = gate
+        if speed_min_set is not None:
+            changes["speed_min_set"] = speed_min_set
+        if speed_max_set is not None:
+            changes["speed_max_set"] = speed_max_set
 
         _LOGGER.debug(
-            "ACTION set_breezer for %s: raw=%s resolved=%s",
+            "ACTION set_breezer for %s: raw=%s changes=%s",
             self._guid,
             raw_params,
             changes,
@@ -412,11 +398,12 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
 
         if not changes:
             _LOGGER.warning(
-                "set_breezer: no parameters resolved for %s — nothing to send",
+                "set_breezer: no parameters given for %s — nothing to send",
                 self._guid,
             )
             return
 
+        data = self._data
         limit = int(data.get("speed_limit") or 6)
         if "speed" in changes and changes["speed"] > limit:
             _LOGGER.warning(
@@ -503,6 +490,13 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         return True
 
     def _breezer_state_matches(self, changes: dict[str, Any]) -> bool:
+        """Check only the fields the user actually asked to change.
+
+        Fields not in `changes` are intentionally ignored — in auto mode
+        the cloud recalculates `speed` from CO₂ and unrelated fields may
+        drift as a side effect (e.g. clamping speed to a lowered
+        `speed_max_set`). Such drift is not a failure.
+        """
         data = self._data
         for key, want in changes.items():
             cur = data.get(key)
@@ -555,10 +549,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     ) -> None:
         """Low-level path for standard climate commands (fan_mode,
         swing_mode, set_temperature, turn_on/off). No verification
-        or retry — these are called by HA core and any retry is
-        handled by the user repeating the action. Only entity service
-        handlers (`async_apply_set_zone`, `async_apply_set_breezer`)
-        implement the verify-and-retry pattern."""
+        or retry — those are handled by the entity service handlers."""
         ok = await self.hass.async_add_executor_job(
             self._apply_changes_sync, require_manual_zone, changes
         )

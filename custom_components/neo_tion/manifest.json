@@ -1,14 +1,11 @@
 {
   "domain": "neo_tion",
   "name": "Neo Tion",
-  "version": "0.1.2",
   "codeowners": ["@TSergeymsk"],
   "config_flow": true,
-  "dependencies": [],
   "documentation": "https://github.com/TSergeymsk/neo_tion_ha",
-  "integration_type": "hub",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/TSergeymsk/neo_tion_ha/issues",
-  "requirements": ["tion>=1.28"],
-  "quality_scale": "bronze"
+  "requirements": ["tion==1.28"],
+  "version": "0.2.0"
 }

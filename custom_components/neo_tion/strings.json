@@ -2,21 +2,34 @@
   "config": {
     "step": {
       "user": {
-        "title": "Connect to Tion Cloud",
-        "description": "Enter your Tion MagicAir account credentials.",
+        "title": "Neo Tion",
+        "description": "Enter the credentials of your MagicAir account.",
         "data": {
           "email": "Email",
-          "password": "Password"
+          "password": "Password",
+          "scan_interval": "Polling interval (seconds, 0 to disable)"
         }
       }
     },
     "error": {
-      "invalid_auth": "Invalid email or password, or the Tion cloud rejected the request.",
-      "no_devices": "Authentication succeeded, but no devices are linked to the account.",
-      "unknown": "Unexpected error. Check the logs."
+      "invalid_auth": "Invalid email or password.",
+      "cannot_connect": "Cannot connect to the Tion cloud. Check your network.",
+      "no_devices": "No devices found in this account.",
+      "unknown": "Unexpected error. See the logs for details."
     },
     "abort": {
       "already_configured": "This account is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Neo Tion options",
+        "description": "How often the integration polls the Tion cloud.",
+        "data": {
+          "scan_interval": "Polling interval (seconds, 0 to disable)"
+        }
+      }
     }
   }
 }

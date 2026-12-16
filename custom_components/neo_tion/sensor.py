@@ -1,6 +1,7 @@
-"""Sensor platform for Neo Tion MagicAir and Breezers."""
+"""Sensor platform for neo_tion."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -8,108 +9,123 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import (
-    PERCENTAGE,
-    UnitOfRatio,
-    UnitOfTemperature,
-)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import PERCENTAGE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .coordinator import TionDataUpdateCoordinator
-from .entity import TionEntity
+from .const import DOMAIN
+from .coordinator import NeoTionCoordinator
+
+
+@dataclass(frozen=True)
+class SensorSpec:
+    key: str
+    name: str
+    unit: str
+    device_class: SensorDeviceClass | None
+    state_class: SensorStateClass | None
+    icon: str | None = None
+
+
+MAGICAIR_SENSORS: tuple[SensorSpec, ...] = (
+    SensorSpec(
+        key="co2",
+        name="CO2",
+        unit="ppm",
+        device_class=SensorDeviceClass.CO2,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:molecule-co2",
+    ),
+    SensorSpec(
+        key="temperature",
+        name="Temperature",
+        unit=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorSpec(
+        key="humidity",
+        name="Humidity",
+        unit=PERCENTAGE,
+        device_class=SensorDeviceClass.HUMIDITY,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+)
+
+BREEZER_SENSORS: tuple[SensorSpec, ...] = (
+    SensorSpec(
+        key="t_out",
+        name="Exhaust temperature",
+        unit=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+)
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: Any,
+    entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: TionDataUpdateCoordinator = entry.runtime_data
-    entities: list[SensorEntity] = []
+    coordinator: NeoTionCoordinator = entry.runtime_data
 
+    entities: list[NeoTionSensor] = []
     for guid, data in coordinator.data.items():
-        name = data.get("name", "Tion Device")
-        device_type = data.get("type")
-
-        if device_type == "magicair":
-            entities.extend([
-                # Заменено на UnitOfRatio.PARTS_PER_MILLION для убирания warning
-                TionSensor(coordinator, guid, name, device_type, "co2", "CO2", UnitOfRatio.PARTS_PER_MILLION, SensorDeviceClass.CO2),
-                TionSensor(coordinator, guid, name, device_type, "temperature", "Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
-                TionSensor(coordinator, guid, name, device_type, "humidity", "Humidity", PERCENTAGE, SensorDeviceClass.HUMIDITY),
-            ])
-
-        elif device_type == "breezer":
-            entities.extend([
-                TionSensor(coordinator, guid, name, device_type, "current_temperature", "Temperature In", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
-                TionSensor(coordinator, guid, name, device_type, "out_temperature", "Temperature Out", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
-                TionSensor(coordinator, guid, name, device_type, "target_temperature", "Target Temperature", UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE),
-                TionSensor(coordinator, guid, name, device_type, "heater_enabled", "Heater State"),
-                TionSensor(coordinator, guid, name, device_type, "speed", "Fan Speed Current"),
-                TionSensor(coordinator, guid, name, device_type, "min_speed", "Fan Speed Min"),
-                TionSensor(coordinator, guid, name, device_type, "max_speed", "Fan Speed Max"),
-                TionSensor(coordinator, guid, name, device_type, "zone_mode", "Mode"),
-                TionSensor(coordinator, guid, name, device_type, "target_co2", "Target CO2", UnitOfRatio.PARTS_PER_MILLION, SensorDeviceClass.CO2),
-                TionSensor(coordinator, guid, name, device_type, "swing_mode", "Swing Mode"),
-            ])
+        dtype = data.get("device_type")
+        if dtype == "magicair":
+            for spec in MAGICAIR_SENSORS:
+                entities.append(NeoTionSensor(coordinator, guid, spec))
+        elif dtype == "breezer":
+            for spec in BREEZER_SENSORS:
+                entities.append(NeoTionSensor(coordinator, guid, spec))
 
     async_add_entities(entities)
 
 
-class TionSensor(TionEntity, SensorEntity):
-    """Representation of a Tion sensor."""
+class NeoTionSensor(CoordinatorEntity[NeoTionCoordinator], SensorEntity):
+    """Read-only value exposed from coordinator.data."""
+
+    _attr_has_entity_name = True
 
     def __init__(
         self,
-        coordinator: TionDataUpdateCoordinator,
+        coordinator: NeoTionCoordinator,
         guid: str,
-        device_name: str,
-        device_type: str,
-        data_key: str,
-        name_suffix: str,
-        unit: str | None = None,
-        device_class: SensorDeviceClass | None = None,
+        spec: SensorSpec,
     ) -> None:
-        super().__init__(coordinator, guid, device_name, device_type)
-        self._data_key = data_key
-        self._attr_unique_id = f"{guid}_{data_key}"
-        self._attr_name = name_suffix
-        self._attr_native_unit_of_measurement = unit
-        self._attr_device_class = device_class
-
-        if unit:
-            self._attr_state_class = SensorStateClass.MEASUREMENT
-
-    @property
-    def native_value(self) -> float | int | str | bool | None:
-        val = self._device_data.get(self._data_key)
-        if isinstance(val, bool):
-            return "on" if val else "off"
-        if self._data_key in ["speed", "min_speed", "max_speed"] and val is not None:
-            return int(val)
-        return val
+        super().__init__(coordinator)
+        self._guid = guid
+        self._spec = spec
+        self._attr_unique_id = f"{DOMAIN}_{guid}_{spec.key}"
+        self._attr_name = spec.name
+        self._attr_native_unit_of_measurement = spec.unit
+        if spec.device_class is not None:
+            self._attr_device_class = spec.device_class
+        if spec.state_class is not None:
+            self._attr_state_class = spec.state_class
+        if spec.icon is not None:
+            self._attr_icon = spec.icon
 
     @property
-    def icon(self) -> str | None:
-        if self._data_key == "speed":
-            speed = int(self.native_value or 0)
-            if 0 <= speed <= 6:
-                return f"mdi:numeric-{speed}-circle-outline"
-            return "mdi:fan"
+    def _data(self) -> dict[str, Any]:
+        return self.coordinator.data.get(self._guid, {})
 
-        icons = {
-            "current_temperature": "mdi:home-thermometer",
-            "out_temperature": "mdi:thermometer-lines",
-            "target_temperature": "mdi:thermometer-check",
-            "temperature": "mdi:thermometer",
-            "co2": "mdi:molecule-co2",
-            "target_co2": "mdi:molecule-co2",
-            "humidity": "mdi:water-percent",
-            "heater_enabled": "mdi:radiator",
-            "zone_mode": "mdi:auto-fix",
-            "swing_mode": "mdi:air-conditioner",
-            "min_speed": "mdi:speedometer-slow",
-            "max_speed": "mdi:speedometer",
-        }
-        return icons.get(self._data_key, "mdi:eye")
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._guid)},
+            name=self._data.get("name"),
+            manufacturer="Tion",
+        )
+
+    @property
+    def available(self) -> bool:
+        return super().available and bool(self._data)
+
+    @property
+    def native_value(self) -> Any:
+        return self._data.get(self._spec.key)

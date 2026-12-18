@@ -270,26 +270,3 @@ Settings → Devices & Services → Neo Tion → Delete. Removes all entities an
 
 License
 See LICENSE in the repository (if present).
-
-text
-
----
-
-## Что изменилось
-
-| Файл | Изменение |
-|---|---|
-| `coordinator.py` | `_safe_attr` helper; В1 — все чтения полей breezer/magicair через `getattr`; `guid` — `continue` + warning при отсутствии; `_cleanup_stale(result)` — чистка `_devices` и `_last_nonzero_*` от пропавших guid |
-| `README.md` | Новый. Честное описание запросов (1 HTTP на цикл), services, logging, troubleshooting, limitations, version history |
-
-## Что НЕ трогалось
-
-`climate.py`, `sensor.py`, `binary_sensor.py`, `config_flow.py`, `diagnostics.py`, `probe.py`, `const.py`, `__init__.py`, `manifest.json`, `services.yaml`, `strings.json`, `translations/*.json`, `scripts.yaml`, `hacs.json`.
-
-## Проверка
-
-1. `ruff check custom_components/neo_tion` — чисто.
-2. Перезагрузить интеграцию.
-3. **Тест 20/20** через `script.neo_tion_autotest` — должен пройти (в логе значения полей те же, что были — `_safe_attr` возвращает те же объекты, только через `getattr`).
-4. **Сценарий удалённого устройства:** если раньше в аккаунте было 2 бризера и один удалили — после следующего поллинга в DEBUG-логе будет `Dropping _devices entries for disappeared guids: {'<guid>'}`, `Dropping _last_nonzero_* for disappeared guids: {'<guid>'}`, а в HA исчезнет сущность.
-5. **Сценарий отсутствующего поля:** если в `tion` у бризера нет какого-то поля (`t_in` условно) — в `data` оно будет `None`, устройство продолжит работать. В логе будет виден полный BREEZER-лог с этим полем `None`, но не будет `Failed to load breezer`.

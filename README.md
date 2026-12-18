@@ -98,13 +98,14 @@ The new interval takes effect immediately — **no reload, no restart**. If you 
 
 Configure the zone attached to a breezer. Missing fields fall back to the last polled value.
 
-```yaml
+``yaml
 service: neo_tion.set_zone
 target:
   entity_id: climate.flat_bedroom
 data:
   mode: auto          # "auto" | "manual"
   target_co2: 800     # ppm, 400..2000
+``
 Behavior notes:
 
 When switching the zone to auto, the cloud forces the breezer's gate to outdoor — this is a cloud-side side effect, not under integration control.

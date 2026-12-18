@@ -99,6 +99,18 @@ def _load_zone(zone) -> None:
         zone.load()
 
 
+def _safe_attr(obj: Any, name: str, default: Any = None) -> Any:
+    """Read an attribute defensively.
+
+    `getattr(obj, name, default)` catches `AttributeError` on missing
+    attributes but does NOT catch exceptions raised by properties (e.g.
+    a `@property` that raises inside). For `tion` objects most fields are
+    plain attributes, so `getattr` is sufficient. If a property raises,
+    the enclosing per-device try/except catches it.
+    """
+    return getattr(obj, name, default)
+
+
 def remove_entities_for_guids(
     hass: HomeAssistant, entry: ConfigEntry, guids: set[str]
 ) -> None:
@@ -174,12 +186,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         speed_min_set: int | None = None,
         speed_max_set: int | None = None,
     ) -> None:
-        """Remember last non-zero values for later `turn_on` restore.
-
-        Only positive values are remembered — zero means "explicitly
-        cleared" (e.g. by `turn_off`) and must not overwrite a previous
-        non-zero value.
-        """
+        """Remember last non-zero values for later `turn_on` restore."""
         if speed is not None and speed > 0:
             self._last_nonzero_speed[guid] = speed
         if speed_min_set is not None and speed_min_set > 0:
@@ -266,6 +273,34 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 "Failed to initiate re-auth flow: %s", reauth_err
             )
 
+    def _cleanup_stale(self, result: dict[str, dict[str, Any]]) -> None:
+        """Drop cached state for guids no longer present in cloud data."""
+        current_guids = set(result.keys())
+
+        stale_devices = set(self._devices) - current_guids
+        if stale_devices:
+            _LOGGER.debug(
+                "Dropping _devices entries for disappeared guids: %s",
+                stale_devices,
+            )
+            for guid in stale_devices:
+                self._devices.pop(guid, None)
+
+        stale_last_nonzero = (
+            set(self._last_nonzero_speed)
+            | set(self._last_nonzero_speed_min)
+            | set(self._last_nonzero_speed_max)
+        ) - current_guids
+        if stale_last_nonzero:
+            _LOGGER.debug(
+                "Dropping _last_nonzero_* for disappeared guids: %s",
+                stale_last_nonzero,
+            )
+            for guid in stale_last_nonzero:
+                self._last_nonzero_speed.pop(guid, None)
+                self._last_nonzero_speed_min.pop(guid, None)
+                self._last_nonzero_speed_max.pop(guid, None)
+
     def _fetch_data_sync(self) -> dict[str, dict[str, Any]]:
         if self._api is None:
             _LOGGER.debug(
@@ -326,30 +361,56 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             try:
                 _load_device(device)
 
-                guid = device.guid
+                # guid is required for keying — skip the whole device if
+                # it's missing. All other fields are read via _safe_attr
+                # so a missing attribute becomes None instead of raising.
+                guid = _safe_attr(device, "guid")
+                if not guid:
+                    _LOGGER.warning(
+                        "Breezer without guid — skipping: %r", device
+                    )
+                    continue
+
                 self._devices[guid] = device
 
-                zone = getattr(device, "zone", None)
+                zone = _safe_attr(device, "zone")
                 zone_mode: str | None = None
                 zone_guid: str | None = None
                 target_co2: int | None = None
                 if zone is not None:
                     try:
                         _load_zone(zone)
-                        zone_mode = zone.mode
-                        target_co2 = zone.target_co2
-                        zone_guid = zone.guid
+                        zone_mode = _safe_attr(zone, "mode")
+                        target_co2 = _safe_attr(zone, "target_co2")
+                        zone_guid = _safe_attr(zone, "guid")
                     except Exception as err:  # noqa: BLE001
                         _LOGGER.debug(
                             "Zone load failed for %s: %s", guid, err
                         )
 
-                speed = device.speed or 0
+                name = _safe_attr(device, "name")
+                is_on = _safe_attr(device, "is_on")
+                speed_raw = _safe_attr(device, "speed")
+                speed = speed_raw if speed_raw is not None else 0
+                speed_min_set = _safe_attr(device, "speed_min_set")
+                speed_max_set = _safe_attr(device, "speed_max_set")
+                speed_limit = _safe_attr(device, "speed_limit")
+                t_set = _safe_attr(device, "t_set")
+                t_in = _safe_attr(device, "t_in")
+                t_out = _safe_attr(device, "t_out")
+                t_min = _safe_attr(device, "t_min")
+                t_max = _safe_attr(device, "t_max")
+                heater_enabled = _safe_attr(device, "heater_enabled")
+                gate = _safe_attr(device, "gate")
+                filter_need_replace = _safe_attr(
+                    device, "filter_need_replace"
+                )
+
                 self.record_last_nonzero(
                     guid,
                     speed=speed,
-                    speed_min_set=device.speed_min_set,
-                    speed_max_set=device.speed_max_set,
+                    speed_min_set=speed_min_set,
+                    speed_max_set=speed_max_set,
                 )
 
                 _LOGGER.debug(
@@ -359,43 +420,43 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     "heater_enabled=%s gate=%s "
                     "zone_mode=%s zone_guid=%s target_co2=%s "
                     "filter_need_replace=%s",
-                    device.name,
+                    name,
                     guid,
-                    device.is_on,
+                    is_on,
                     speed,
-                    device.speed_min_set,
-                    device.speed_max_set,
-                    device.speed_limit,
-                    device.t_set,
-                    device.t_in,
-                    device.t_out,
-                    device.heater_enabled,
-                    device.gate,
+                    speed_min_set,
+                    speed_max_set,
+                    speed_limit,
+                    t_set,
+                    t_in,
+                    t_out,
+                    heater_enabled,
+                    gate,
                     zone_mode,
                     zone_guid,
                     target_co2,
-                    device.filter_need_replace,
+                    filter_need_replace,
                 )
 
                 result[guid] = {
                     "device_type": "breezer",
-                    "name": device.name,
-                    "is_on": device.is_on,
+                    "name": name,
+                    "is_on": is_on,
                     "speed": speed,
-                    "t_set": device.t_set,
-                    "heater_enabled": device.heater_enabled,
-                    "gate": device.gate,
-                    "t_in": device.t_in,
-                    "t_out": device.t_out,
-                    "filter_need_replace": device.filter_need_replace,
+                    "t_set": t_set,
+                    "heater_enabled": heater_enabled,
+                    "gate": gate,
+                    "t_in": t_in,
+                    "t_out": t_out,
+                    "filter_need_replace": filter_need_replace,
                     "zone_mode": zone_mode,
                     "zone_guid": zone_guid,
                     "target_co2": target_co2,
-                    "speed_min_set": device.speed_min_set,
-                    "speed_max_set": device.speed_max_set,
-                    "t_min": device.t_min,
-                    "t_max": device.t_max,
-                    "speed_limit": device.speed_limit,
+                    "speed_min_set": speed_min_set,
+                    "speed_max_set": speed_max_set,
+                    "t_min": t_min,
+                    "t_max": t_max,
+                    "speed_limit": speed_limit,
                     "last_nonzero_speed": self.get_last_nonzero_speed(
                         guid
                     ),
@@ -403,7 +464,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning(
                     "Failed to load breezer %s: %s",
-                    getattr(device, "guid", "<unknown>"),
+                    _safe_attr(device, "guid", "<unknown>"),
                     err,
                 )
                 continue
@@ -423,29 +484,41 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
             try:
                 _load_device(device)
-                guid = device.guid
+
+                guid = _safe_attr(device, "guid")
+                if not guid:
+                    _LOGGER.warning(
+                        "MagicAir without guid — skipping: %r", device
+                    )
+                    continue
+
                 self._devices[guid] = device
+
+                name = _safe_attr(device, "name")
+                co2 = _safe_attr(device, "co2")
+                temperature = _safe_attr(device, "temperature")
+                humidity = _safe_attr(device, "humidity")
 
                 _LOGGER.debug(
                     "MAGICAIR %r (%s): co2=%s temperature=%s humidity=%s",
-                    device.name,
+                    name,
                     guid,
-                    device.co2,
-                    device.temperature,
-                    device.humidity,
+                    co2,
+                    temperature,
+                    humidity,
                 )
 
                 result[guid] = {
                     "device_type": "magicair",
-                    "name": device.name,
-                    "co2": device.co2,
-                    "temperature": device.temperature,
-                    "humidity": device.humidity,
+                    "name": name,
+                    "co2": co2,
+                    "temperature": temperature,
+                    "humidity": humidity,
                 }
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning(
                     "Failed to load MagicAir %s: %s",
-                    getattr(device, "guid", "<unknown>"),
+                    _safe_attr(device, "guid", "<unknown>"),
                     err,
                 )
                 continue
@@ -457,5 +530,8 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             len(breezers),
             len(magicairs),
         )
+
+        # Drop cached state for devices that disappeared since last poll.
+        self._cleanup_stale(result)
 
         return result

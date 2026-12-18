@@ -35,6 +35,16 @@ SWING_TO_GATE = {v: k for k, v in GATE_TO_SWING.items()}
 ZONE_MODES = ["auto", "manual"]
 
 
+def _int_or_none(value: Any) -> int | None:
+    """Convert to int without swallowing a legitimate 0."""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -129,11 +139,14 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     # --- Temperature -----------------------------------------------------
     @property
     def min_temp(self) -> float:
-        return float(self._data.get("t_min") or 10)
+        # `is not None` (not `or`) — cloud may legitimately report 0.
+        value = self._data.get("t_min")
+        return float(value) if value is not None else 10.0
 
     @property
     def max_temp(self) -> float:
-        return float(self._data.get("t_max") or 30)
+        value = self._data.get("t_max")
+        return float(value) if value is not None else 30.0
 
     @property
     def native_target_temperature(self) -> float | None:
@@ -171,17 +184,24 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     # --- Fan / swing -----------------------------------------------------
     @property
     def fan_mode(self) -> str | None:
-        speed = self._data.get("speed") or 0
-        return str(speed) if speed > 0 else None
+        speed = _int_or_none(self._data.get("speed"))
+        if speed is None or speed <= 0:
+            return None
+        return str(speed)
 
     @property
     def fan_modes(self) -> list[str]:
-        limit = int(self._data.get("speed_limit") or 6)
+        limit = _int_or_none(self._data.get("speed_limit"))
+        if limit is None:
+            limit = 6
         return [str(i) for i in range(1, limit + 1)]
 
     @property
     def swing_mode(self) -> str:
-        return GATE_TO_SWING.get(self._data.get("gate"), "indoor")
+        gate = self._data.get("gate")
+        if gate is None:
+            return "indoor"
+        return GATE_TO_SWING.get(gate, "indoor")
 
     @property
     def swing_modes(self) -> list[str]:
@@ -209,7 +229,9 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             speed = int(fan_mode)
         except (TypeError, ValueError):
             return
-        limit = int(self._data.get("speed_limit") or 6)
+        limit = _int_or_none(self._data.get("speed_limit"))
+        if limit is None:
+            limit = 6
         if not 0 <= speed <= limit:
             return
         await self._apply_changes(speed=speed)
@@ -230,7 +252,9 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             await self.async_turn_on()
 
     async def async_turn_on(self) -> None:
-        limit = int(self._data.get("speed_limit") or 6)
+        limit = _int_or_none(self._data.get("speed_limit"))
+        if limit is None:
+            limit = 6
         speed = min(self.coordinator.get_last_nonzero_speed(self._guid), limit)
         await self._apply_changes(speed=speed)
 
@@ -290,9 +314,13 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         )
 
         for attempt in (1, 2):
-            ok = await self.hass.async_add_executor_job(
-                self._apply_zone_sync, want_mode, want_co2
-            )
+            # Lock only around the cloud I/O — release before refresh,
+            # otherwise _async_update_data (which takes the same lock)
+            # would deadlock.
+            async with self.coordinator.lock:
+                ok = await self.hass.async_add_executor_job(
+                    self._apply_zone_sync, want_mode, want_co2
+                )
             await self.coordinator.async_refresh()
 
             if not self.coordinator.last_update_success:
@@ -406,7 +434,9 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             return
 
         data = self._data
-        limit = int(data.get("speed_limit") or 6)
+        limit = _int_or_none(data.get("speed_limit"))
+        if limit is None:
+            limit = 6
         if "speed" in changes and changes["speed"] > limit:
             _LOGGER.warning(
                 "set_breezer: speed %s exceeds device limit %s for %s",
@@ -421,9 +451,11 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         )
 
         for attempt in (1, 2):
-            ok = await self.hass.async_add_executor_job(
-                self._apply_changes_sync, gate_changed, changes
-            )
+            # See async_apply_set_zone for lock-vs-refresh ordering.
+            async with self.coordinator.lock:
+                ok = await self.hass.async_add_executor_job(
+                    self._apply_changes_sync, gate_changed, changes
+                )
             await self.coordinator.async_refresh()
 
             if not self.coordinator.last_update_success:
@@ -511,14 +543,14 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         self, mode: str, target_co2: int | None
     ) -> bool:
         device = self.coordinator.get_device(self._guid)
-        if device is None or getattr(device, "zone", None) is None:
+        zone = getattr(device, "zone", None) if device is not None else None
+        if device is None or zone is None:
             _LOGGER.debug(
                 "set_zone: %s has no attached zone — cannot apply",
                 self._guid,
             )
             return False
 
-        zone = device.zone
         try:
             _LOGGER.debug(
                 "CLOUD REQUEST: zone.send(mode=%s, target_co2=%s) for %s",
@@ -546,9 +578,10 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         """Low-level path for standard climate commands (fan_mode,
         swing_mode, set_temperature, turn_on/off). No verification
         or retry — those are handled by the entity service handlers."""
-        ok = await self.hass.async_add_executor_job(
-            self._apply_changes_sync, require_manual_zone, changes
-        )
+        async with self.coordinator.lock:
+            ok = await self.hass.async_add_executor_job(
+                self._apply_changes_sync, require_manual_zone, changes
+            )
         if not ok:
             _LOGGER.warning(
                 "Failed to apply changes to %s: %s",
@@ -568,32 +601,35 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             )
             return False
 
-        if require_manual_zone and getattr(device, "zone", None) is not None:
-            try:
-                if device.zone.mode != "manual":
-                    _LOGGER.debug(
-                        "CLOUD REQUEST: zone.send(mode='manual') for %s "
-                        "before gate change",
-                        self._guid,
-                    )
-                    device.zone.mode = "manual"
-                    zone_ok = bool(device.zone.send())
-                    _LOGGER.debug(
-                        "CLOUD RESPONSE: zone.send() for %s -> %s",
-                        self._guid,
-                        zone_ok,
-                    )
-                    if not zone_ok:
-                        _LOGGER.warning(
-                            "Zone switch failed before gate change for %s",
+        if require_manual_zone:
+            zone = getattr(device, "zone", None)
+            if zone is not None:
+                try:
+                    if zone.mode != "manual":
+                        _LOGGER.debug(
+                            "CLOUD REQUEST: zone.send(mode='manual') for %s "
+                            "before gate change",
                             self._guid,
                         )
-                        return False
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.error(
-                    "Zone switch raised for %s: %s", self._guid, err
-                )
-                return False
+                        zone.mode = "manual"
+                        zone_ok = bool(zone.send())
+                        _LOGGER.debug(
+                            "CLOUD RESPONSE: zone.send() for %s -> %s",
+                            self._guid,
+                            zone_ok,
+                        )
+                        if not zone_ok:
+                            _LOGGER.warning(
+                                "Zone switch failed before gate change "
+                                "for %s",
+                                self._guid,
+                            )
+                            return False
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.error(
+                        "Zone switch raised for %s: %s", self._guid, err
+                    )
+                    return False
 
         applied: dict[str, Any] = {}
         for key, value in changes.items():

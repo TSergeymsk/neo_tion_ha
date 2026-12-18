@@ -1,6 +1,7 @@
 """Data update coordinator for neo_tion."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import timedelta
@@ -51,7 +52,15 @@ def _create_tion_api(email: str, password: str) -> TionApi:
 
 
 class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
-    """Polls the Tion cloud and normalizes data for entities."""
+    """Polls the Tion cloud and normalizes data for entities.
+
+    Also owns the device-level lock that serializes cloud I/O between
+    the polling loop and entity service calls. The `tion` library mutates
+    live objects (setattr + send) with no internal synchronisation, so
+    concurrent reads (`device.load`) and writes (`setattr` + `send`) on
+    the same object would interleave `setattr`-ed values with fresh cloud
+    data. A single asyncio.Lock per config entry serializes both paths.
+    """
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         interval = _resolve_interval(entry)
@@ -68,6 +77,19 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._devices: dict[str, Breezer | MagicAir] = {}
         self._last_nonzero_speed: dict[str, int] = {}
         self.last_error: str | None = None
+        # Serializes cloud I/O between polling (load) and services
+        # (setattr + send) on the shared live `tion` objects.
+        self._lock = asyncio.Lock()
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        """Lock covering any cloud I/O on this config entry's devices.
+
+        Callers must release before triggering a coordinator refresh —
+        `_async_update_data` itself takes this lock, so holding it while
+        awaiting `async_refresh()` would deadlock.
+        """
+        return self._lock
 
     # --- Interval control (called from the options listener) ------------
     @callback
@@ -91,19 +113,28 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     # --- Update cycle ---------------------------------------------------
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
-        try:
-            return await self.hass.async_add_executor_job(self._fetch_data_sync)
-        except requests.exceptions.RequestException as err:
-            self.last_error = str(err)
-            _LOGGER.debug("HTTP-level failure during cloud poll: %s", err)
-            raise UpdateFailed(str(err)) from err
-        except UpdateFailed as err:
-            self.last_error = str(err)
-            raise
-        except Exception as err:
-            self.last_error = str(err)
-            _LOGGER.debug("Unexpected failure during cloud poll: %r", err)
-            raise UpdateFailed(str(err)) from err
+        # Take the device lock around the whole cloud poll — see class
+        # docstring for rationale.
+        async with self._lock:
+            try:
+                return await self.hass.async_add_executor_job(
+                    self._fetch_data_sync
+                )
+            except requests.exceptions.RequestException as err:
+                self.last_error = str(err)
+                _LOGGER.debug(
+                    "HTTP-level failure during cloud poll: %s", err
+                )
+                raise UpdateFailed(str(err)) from err
+            except UpdateFailed as err:
+                self.last_error = str(err)
+                raise
+            except Exception as err:
+                self.last_error = str(err)
+                _LOGGER.debug(
+                    "Unexpected failure during cloud poll: %r", err
+                )
+                raise UpdateFailed(str(err)) from err
 
     def _fetch_data_sync(self) -> dict[str, dict[str, Any]]:
         if self._api is None:
@@ -146,13 +177,16 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             guid = device.guid
             self._devices[guid] = device
 
+            zone = getattr(device, "zone", None)
             zone_mode: str | None = None
+            zone_guid: str | None = None
             target_co2: int | None = None
-            if device.zone is not None:
+            if zone is not None:
                 try:
-                    device.zone.load(force=False)
-                    zone_mode = device.zone.mode
-                    target_co2 = device.zone.target_co2
+                    zone.load(force=False)
+                    zone_mode = zone.mode
+                    target_co2 = zone.target_co2
+                    zone_guid = zone.guid
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.debug(
                         "Zone load failed for %s: %s", guid, err
@@ -164,10 +198,11 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
             _LOGGER.debug(
                 "BREEZER %r (%s): "
-                "is_on=%s speed=%s speed_min_set=%s speed_max_set=%s speed_limit=%s "
-                "t_set=%s t_in=%s t_out=%s "
+                "is_on=%s speed=%s speed_min_set=%s speed_max_set=%s "
+                "speed_limit=%s t_set=%s t_in=%s t_out=%s "
                 "heater_enabled=%s gate=%s "
-                "zone_mode=%s target_co2=%s filter_need_replace=%s",
+                "zone_mode=%s zone_guid=%s target_co2=%s "
+                "filter_need_replace=%s",
                 device.name,
                 guid,
                 device.is_on,
@@ -181,6 +216,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 device.heater_enabled,
                 device.gate,
                 zone_mode,
+                zone_guid,
                 target_co2,
                 device.filter_need_replace,
             )
@@ -197,6 +233,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 "t_out": device.t_out,
                 "filter_need_replace": device.filter_need_replace,
                 "zone_mode": zone_mode,
+                "zone_guid": zone_guid,
                 "target_co2": target_co2,
                 "speed_min_set": device.speed_min_set,
                 "speed_max_set": device.speed_max_set,

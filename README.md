@@ -1,3 +1,4 @@
+```markdown
 # Neo Tion
 
 Custom Home Assistant integration for **Tion breezers** and **MagicAir** air quality sensors, controlled through the Tion (MagicAir) cloud API.
@@ -98,26 +99,25 @@ The new interval takes effect immediately — **no reload, no restart**. If you 
 
 Configure the zone attached to a breezer. Missing fields fall back to the last polled value.
 
-``yaml
+```yaml
 service: neo_tion.set_zone
 target:
   entity_id: climate.flat_bedroom
 data:
   mode: auto          # "auto" | "manual"
   target_co2: 800     # ppm, 400..2000
-``
-Behavior notes:
+```
 
-When switching the zone to auto, the cloud forces the breezer's gate to outdoor — this is a cloud-side side effect, not under integration control.
+**Behavior notes:**
+- When switching the zone to `auto`, the cloud forces the breezer's `gate` to `outdoor` — this is a cloud-side side effect, not under integration control.
+- In `auto` mode the cloud controls fan speed according to CO₂; the integration displays the current speed but doesn't override it.
+- `send()` is verified by state after refresh; if the cloud didn't apply the change, one retry is performed.
 
-In auto mode the cloud controls fan speed according to CO₂; the integration displays the current speed but doesn't override it.
+### `neo_tion.set_breezer`
 
-send() is verified by state after refresh; if the cloud didn't apply the change, one retry is performed.
-
-neo_tion.set_breezer
 Configure the breezer itself. Missing fields fall back to the last polled value.
 
-yaml
+```yaml
 service: neo_tion.set_breezer
 target:
   entity_id: climate.flat_bedroom
@@ -128,145 +128,152 @@ data:
   gate: 1                # 0=indoor, 1=mixed, 2=outdoor
   speed_min_set: 1       # auto-mode minimum speed, 0..6
   speed_max_set: 3       # auto-mode maximum speed, 0..6
-Behavior notes:
+```
 
-Setting speed: 0 (or pressing OFF on the climate card) sends speed=0, speed_min_set=0, speed_max_set=0. This guarantees the cloud's auto algorithm cannot restart the fan when CO₂ exceeds the target. turn_on restores all three from the last known non-zero values.
+**Behavior notes:**
+- Setting `speed: 0` (or pressing OFF on the climate card) sends `speed=0, speed_min_set=0, speed_max_set=0`. This guarantees the cloud's auto algorithm cannot restart the fan when CO₂ exceeds the target. `turn_on` restores all three from the last known non-zero values.
+- Changing `gate` when the zone is `auto` first switches the zone to `manual` automatically (per `tion` spec).
+- `speed` is validated against the device's `speed_limit` before sending.
+- `send()` is verified by state after refresh; one retry on mismatch.
 
-Changing gate when the zone is auto first switches the zone to manual automatically (per tion spec).
+### `neo_tion.force_refresh`
 
-speed is validated against the device's speed_limit before sending.
+Re-poll the Tion cloud for **all devices** in this config entry.
 
-send() is verified by state after refresh; one retry on mismatch.
-
-neo_tion.force_refresh
-Re-poll the Tion cloud for all devices in this config entry.
-
-yaml
+```yaml
 service: neo_tion.force_refresh
 target:
   entity_id: climate.flat_bedroom
-Behavior note: the underlying cloud API does not support partial refresh — the get_data() call always returns the full account. A "targeted" refresh is not possible; the service description says so explicitly.
+```
 
-Polling behavior / API request count
+**Behavior note:** the underlying cloud API does not support partial refresh — the `get_data()` call always returns the full account. A "targeted" refresh is not possible; the service description says so explicitly.
+
+---
+
+## Polling behavior / API request count
+
 Per poll cycle:
 
-One get_data(force=True) call → one HTTP request (GET /location).
+1. **One** `get_data(force=True)` call → **one HTTP request** (`GET /location`).
+2. Per-device `load(force=False)` calls reuse the library's internal cache (no extra HTTP within `min_update_interval_sec = 10`).
+3. **Total: 1 HTTP request per poll cycle**, regardless of device count.
 
-Per-device load(force=False) calls reuse the library's internal cache (no extra HTTP within min_update_interval_sec = 10).
-
-Total: 1 HTTP request per poll cycle, regardless of device count.
-
-At the default 120 s interval this is 30 requests per hour to the Tion cloud.
+At the default 120 s interval this is **30 requests per hour** to the Tion cloud.
 
 Changing the interval from the UI immediately updates the cadence — no restart, no reload.
 
-Logging
-To see every cloud request and response in DEBUG, add to configuration.yaml:
+---
 
-yaml
+## Logging
+
+To see every cloud request and response in DEBUG, add to `configuration.yaml`:
+
+```yaml
 logger:
   logs:
     custom_components.neo_tion: debug
-With custom_components.neo_tion at debug, the integration automatically raises the tion and urllib3.connectionpool loggers to DEBUG (unless you set them explicitly in configuration.yaml). This gives you the full picture:
+```
 
-CLOUD REQUEST: ... — what we're about to send
+With `custom_components.neo_tion` at `debug`, the integration **automatically raises** the `tion` and `urllib3.connectionpool` loggers to `DEBUG` (unless you set them explicitly in `configuration.yaml`). This gives you the full picture:
 
-CLOUD RESPONSE: ... — how the cloud replied
+- `CLOUD REQUEST: ...` — what we're about to send
+- `CLOUD RESPONSE: ...` — how the cloud replied
+- `Breezer '...' (guid): is_on=... speed=...` — state after each poll
+- `ACTION set_breezer ...: raw={...} changes={...}` — what the user sent
+- `CLOUD RESPONSE: breezer.send() for ... -> True (post-send={...})` — what the library object held at send() time
+- `urllib3` lines — HTTP method, URL, status code, response size
 
-Breezer '...' (guid): is_on=... speed=... — state after each poll
+Sample sequence on a `set_breezer` call:
 
-ACTION set_breezer ...: raw={...} changes={...} — what the user sent
-
-CLOUD RESPONSE: breezer.send() for ... -> True (post-send={...}) — what the library object held at send() time
-
-urllib3 lines — HTTP method, URL, status code, response size
-
-Sample sequence on a set_breezer call:
-
-text
+```
 ACTION set_breezer for 791bf1a7-...: raw={'speed': None, 't_set': 21, ...} changes={'t_set': 21, ...}
 CLOUD REQUEST: breezer.send() for 791bf1a7-... with changes={'t_set': 21} (before={'t_set': 22.0})
 POST /device/791bf1a7-.../mode HTTP/1.1 200 227
 CLOUD RESPONSE: breezer.send() for 791bf1a7-... -> True (post-send={'t_set': 21})
 CLOUD RESPONSE: get_data(force=True) -> True in 2.11s
 BREEZER 'Bedroom' (791bf1a7-...): ... t_set=21.0 ...
-Troubleshooting
-"Invalid email or password"
-The cloud rejected the credentials. The integration distinguishes auth from network failures by probing GET /location — if the cloud is reachable and returns 401, you get "Invalid email or password". If the cloud is unreachable, you get "Cannot connect to the Tion cloud. Check your network.".
+```
 
-"Cannot connect to the Tion cloud"
+---
+
+## Troubleshooting
+
+### "Invalid email or password"
+
+The cloud rejected the credentials. The integration distinguishes auth from network failures by probing `GET /location` — if the cloud is reachable and returns 401, you get "Invalid email or password". If the cloud is unreachable, you get "Cannot connect to the Tion cloud. Check your network.".
+
+### "Cannot connect to the Tion cloud"
+
 Network problem, timeout, or the Tion cloud is temporarily unavailable. Check your network — the integration will retry on the next poll cycle.
 
-Integration stopped updating after password change
-HA should show a re-authentication dialog automatically. If it didn't appear, open Settings → Devices & Services → Neo Tion → ⋮ → Re-authenticate.
+### Integration stopped updating after password change
+
+HA should show a **re-authentication dialog** automatically. If it didn't appear, open **Settings → Devices & Services → Neo Tion → ⋮ → Re-authenticate**.
 
 After 3 consecutive failed polls the integration also initiates a re-auth prompt programmatically — in case the failure was auth-related but could not be classified.
 
-"Device is unavailable" or sensors are missing
-Check the DEBUG log for lines like Failed to load breezer <guid>: .... A single device failing does not stop the entire poll cycle — other devices continue updating. If a device consistently fails, its guid is likely not returned by the cloud anymore. Remove it from the account or reload the integration.
+### "Device is unavailable" or sensors are missing
 
-"Cannot assign attribute on non-namespace object" (old versions)
-Fixed in 0.2.0 — internal autotest script moved to HA counter helpers.
+Check the DEBUG log for lines like `Failed to load breezer <guid>: ...`. A single device failing does not stop the entire poll cycle — other devices continue updating. If a device consistently fails, its `guid` is likely not returned by the cloud anymore. Remove it from the account or reload the integration.
 
-Download diagnostics
-Settings → Devices & Services → Neo Tion → ⋮ → Download diagnostics.
+### "Cannot assign attribute on non-namespace object" (old versions)
 
-The download contains entry/coordinator summary and device state, filtered through an explicit whitelist — if the tion library ever includes a token or password inside a device dict, it will not leak into the file. Credentials (email / password) live only in entry.data and are excluded.
+Fixed in 0.2.0 — internal autotest script moved to HA `counter` helpers.
 
-Limitations
-Cloud-only. No local protocol. If the Tion cloud is down, the integration is down.
+### Download diagnostics
 
-Undocumented API. The Tion cloud API is not publicly documented. Behavior may change without notice.
+**Settings → Devices & Services → Neo Tion → ⋮ → Download diagnostics**.
 
-hvac_action semantics. hvac_action returns HEATING when heater_enabled=True, FAN otherwise, OFF when speed=0. It does not reflect whether the target temperature has actually been reached — the API does not publish that signal.
+The download contains entry/coordinator summary and device state, filtered through an **explicit whitelist** — if the `tion` library ever includes a token or password inside a device dict, it will not leak into the file. Credentials (email / password) live only in `entry.data` and are excluded.
 
-speed in auto mode is controlled by the cloud based on CO₂. The integration displays the current value but does not try to override it (that's what auto means).
+---
 
-t_set drift. After toggling heater_enabled the cloud sometimes adjusts t_set on its own (e.g. 24 → 22). Observed empirically; not under integration control.
+## Limitations
 
-gate forced to outdoor when switching the zone to auto. Cloud-side behavior.
+- **Cloud-only.** No local protocol. If the Tion cloud is down, the integration is down.
+- **Undocumented API.** The Tion cloud API is not publicly documented. Behavior may change without notice.
+- **`hvac_action` semantics.** `hvac_action` returns `HEATING` when `heater_enabled=True`, `FAN` otherwise, `OFF` when speed=0. It does **not** reflect whether the target temperature has actually been reached — the API does not publish that signal.
+- **`speed` in auto mode** is controlled by the cloud based on CO₂. The integration displays the current value but does not try to override it (that's what `auto` means).
+- **`t_set` drift.** After toggling `heater_enabled` the cloud sometimes adjusts `t_set` on its own (e.g. `24 → 22`). Observed empirically; not under integration control.
+- **`gate` forced to `outdoor`** when switching the zone to `auto`. Cloud-side behavior.
+- **`speed=0` zeros `speed_min_set` / `speed_max_set`** unless you pass them explicitly in the same `set_breezer` call. This is intentional: it guarantees the cloud won't restart the fan in auto mode when CO₂ is above the target.
 
-speed=0 zeros speed_min_set / speed_max_set unless you pass them explicitly in the same set_breezer call. This is intentional: it guarantees the cloud won't restart the fan in auto mode when CO₂ is above the target.
+---
 
-Version history
-0.2.0
-Configurable polling interval (scan_interval, default 120, 0 disables) — changeable without reload via Configure
+## Version history
 
-Re-authentication flow (async_step_reauth) + ConfigEntryAuthFailed classification via GET /location probe
+### 0.2.0
 
-Dynamic device discovery: new devices added to the account appear without reload; removed devices are cleaned up (entity registry + caches)
+- Configurable polling interval (`scan_interval`, default 120, `0` disables) — changeable without reload via Configure
+- Re-authentication flow (`async_step_reauth`) + `ConfigEntryAuthFailed` classification via `GET /location` probe
+- Dynamic device discovery: new devices added to the account appear without reload; removed devices are cleaned up (entity registry + caches)
+- Per-device error isolation — one broken device no longer breaks the whole poll
+- External timeout (`CLOUD_IO_TIMEOUT = 30 s`) on all cloud I/O
+- `asyncio.Lock` serializing polling vs. service calls on shared live objects
+- `device.load` / `zone.load` / `get_devices` signature fallbacks (tolerance to minor `tion` drift)
+- Service calls verified by state after refresh + one retry on mismatch
+- `is_on` write removed (read-only in `tion`); all writes go through `speed`
+- `speed` / `speed_min_set` / `speed_max_set` support for 0 — auto mode can fully stop the fan; "turn off" zeros all three
+- `turn_on` restores previous non-zero `speed` + `min` + `max` (symmetric OFF → ON)
+- Honest `force_refresh` description (full account refresh, not targeted)
+- Diagnostics whitelist — devices filtered by explicit field set
+- `current_temperature` in climate now shows exhaust air temperature (`t_out`)
+- `CLOUD REQUEST` / `CLOUD RESPONSE` DEBUG logging with pre-send / post-send attribute state
+- All fixes accumulated from code-review passes (critical + high + medium severities)
 
-Per-device error isolation — one broken device no longer breaks the whole poll
+### 0.1.x
 
-External timeout (CLOUD_IO_TIMEOUT = 30 s) on all cloud I/O
+- Initial release: climate + sensors + binary_sensor, three services, basic polling
 
-asyncio.Lock serializing polling vs. service calls on shared live objects
+---
 
-device.load / zone.load / get_devices signature fallbacks (tolerance to minor tion drift)
+## Removal
 
-Service calls verified by state after refresh + one retry on mismatch
+**Settings → Devices & Services → Neo Tion → Delete**. Removes all entities and devices created by the integration. The stored credentials (`entry.data`) are removed with the entry.
 
-is_on write removed (read-only in tion); all writes go through speed
+---
 
-speed / speed_min_set / speed_max_set support for 0 — auto mode can fully stop the fan; "turn off" zeros all three
+## License
 
-turn_on restores previous non-zero speed + min + max (symmetric OFF → ON)
-
-Honest force_refresh description (full account refresh, not targeted)
-
-Diagnostics whitelist — devices filtered by explicit field set
-
-current_temperature in climate now shows exhaust air temperature (t_out)
-
-CLOUD REQUEST / CLOUD RESPONSE DEBUG logging with pre-send / post-send attribute state
-
-All fixes accumulated from code-review passes (critical + high + medium severities)
-
-0.1.x
-Initial release: climate + sensors + binary_sensor, three services, basic polling
-
-Removal
-Settings → Devices & Services → Neo Tion → Delete. Removes all entities and devices created by the integration. The stored credentials (entry.data) are removed with the entry.
-
-License
-See LICENSE in the repository (if present).
+See `LICENSE` in the repository (if present).
+```

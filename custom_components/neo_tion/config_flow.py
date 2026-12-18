@@ -45,16 +45,22 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 )
 
 
+def _cloud_reachable() -> bool:
+    """Best-effort reachability probe — same as in coordinator.py.
+
+    Used to disambiguate `get_data() == False` (auth vs network).
+    """
+    try:
+        r = requests.head("https://api2.magicair.tion.ru/", timeout=5)
+        return r.status_code < 500
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def _validate_credentials(hass, email: str, password: str) -> None:
     """Validate credentials against the Tion cloud.
 
-    The `tion` library does not expose a dedicated exception class:
-    - HTTP/network failures raise `requests.exceptions.RequestException`;
-    - explicit cloud rejections (401 after token refresh) are surfaced
-      as a `False` return value from `get_data()`.
-    Both cases are reported as `_CannotConnect` because they cannot be
-    distinguished from the outside; `InvalidAuth` is left unused as a
-    hook for future library versions.
+    Raises `_InvalidAuth`, `_CannotConnect`, or `_NoDevicesFound`.
     """
 
     def _sync() -> None:
@@ -65,19 +71,32 @@ async def _validate_credentials(hass, email: str, password: str) -> None:
                 auth_fname=None,
                 min_update_interval_sec=10,
             )
+        except requests.exceptions.HTTPError as err:
+            status = getattr(getattr(err, "response", None), "status_code", None)
+            if status in (401, 403):
+                raise _InvalidAuth(str(err)) from err
+            raise _CannotConnect(str(err)) from err
         except requests.exceptions.RequestException as err:
             raise _CannotConnect(str(err)) from err
-        except Exception as err:  # unexpected library failure
+        except Exception as err:  # noqa: BLE001
             raise _CannotConnect(str(err)) from err
 
         try:
             ok = api.get_data(force=True)
-        except requests.exceptions.RequestException as err:
+        except requests.exceptions.HTTPError as err:
+            status = getattr(getattr(err, "response", None), "status_code", None)
+            if status in (401, 403):
+                raise _InvalidAuth(str(err)) from err
             raise _CannotConnect(str(err)) from err
-        except Exception as err:
+        except requests.exceptions.RequestException as err:
             raise _CannotConnect(str(err)) from err
 
         if not ok:
+            # Disambiguate: if cloud is reachable, this is auth.
+            if _cloud_reachable():
+                raise _InvalidAuth(
+                    "Cloud rejected credentials (get_data returned False)"
+                )
             raise _CannotConnect("Failed to fetch data from cloud")
 
         if not api.get_devices():
@@ -87,8 +106,10 @@ async def _validate_credentials(hass, email: str, password: str) -> None:
         await hass.async_add_executor_job(_sync)
     except (_InvalidAuth, _CannotConnect, _NoDevicesFound):
         raise
-    except Exception as err:
-        _LOGGER.exception("Unexpected error during credential validation: %s", err)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.exception(
+            "Unexpected error during credential validation: %s", err
+        )
         raise _CannotConnect(str(err)) from err
 
 
@@ -134,6 +155,48 @@ class NeoTionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="user",
             data_schema=STEP_USER_DATA_SCHEMA,
+            errors=errors,
+        )
+
+    async def async_step_reauth(
+        self, entry_data: dict[str, Any]
+    ) -> FlowResult:
+        """Triggered by ConfigEntryAuthFailed or entry.async_start_reauth."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Ask for a new password and re-validate credentials."""
+        errors: dict[str, str] = {}
+        entry = self.config_entry
+
+        if user_input is not None:
+            email = entry.data[CONF_EMAIL]
+            password = user_input[CONF_PASSWORD]
+
+            try:
+                await _validate_credentials(self.hass, email, password)
+            except _InvalidAuth:
+                errors["base"] = "invalid_auth"
+            except _CannotConnect:
+                errors["base"] = "cannot_connect"
+            except _NoDevicesFound:
+                errors["base"] = "no_devices"
+            except Exception:  # pragma: no cover
+                _LOGGER.exception("Unexpected error during re-auth")
+                errors["base"] = "unknown"
+            else:
+                return self.async_update_reload_and_abort(
+                    entry,
+                    data={**entry.data, CONF_PASSWORD: password},
+                    reason="reauth_successful",
+                )
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            description_placeholders={"email": entry.data[CONF_EMAIL]},
             errors=errors,
         )
 

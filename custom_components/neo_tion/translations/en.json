@@ -9,6 +9,13 @@
           "password": "Password",
           "scan_interval": "Polling interval (seconds, 0 to disable)"
         }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate Neo Tion",
+        "description": "Enter the updated password for {email}.",
+        "data": {
+          "password": "Password"
+        }
       }
     },
     "error": {
@@ -18,7 +25,8 @@
       "unknown": "Unexpected error. See the logs for details."
     },
     "abort": {
-      "already_configured": "This account is already configured."
+      "already_configured": "This account is already configured.",
+      "reauth_successful": "Re-authentication was successful."
     }
   },
   "options": {
@@ -69,11 +77,11 @@
         },
         "speed_min_set": {
           "name": "Min speed (auto)",
-          "description": "Minimum fan speed in auto mode."
+          "description": "Minimum fan speed in auto mode (0 = fan can stop)."
         },
         "speed_max_set": {
           "name": "Max speed (auto)",
-          "description": "Maximum fan speed in auto mode."
+          "description": "Maximum fan speed in auto mode (0 = disable auto control)."
         }
       }
     },

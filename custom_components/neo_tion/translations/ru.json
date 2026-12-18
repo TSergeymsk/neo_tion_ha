@@ -1,0 +1,43 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Neo Tion",
+        "description": "Введите учётные данные аккаунта MagicAir.",
+        "data": {
+          "email": "Email",
+          "password": "Пароль",
+          "scan_interval": "Интервал опроса (секунды, 0 — отключить)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Повторная авторизация Neo Tion",
+        "description": "Введите новый пароль для {email}.",
+        "data": {
+          "password": "Пароль"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Неверный email или пароль.",
+      "cannot_connect": "Не удалось подключиться к облаку Tion. Проверьте сеть.",
+      "no_devices": "В этом аккаунте нет устройств.",
+      "unknown": "Неизвестная ошибка. Подробности в логах."
+    },
+    "abort": {
+      "already_configured": "Этот аккаунт уже настроен.",
+      "reauth_successful": "Повторная авторизация выполнена."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Настройки Neo Tion",
+        "description": "Как часто интеграция опрашивает облако Tion.",
+        "data": {
+          "scan_interval": "Интервал опроса (секунды, 0 — отключить)"
+        }
+      }
+    }
+  }
+}

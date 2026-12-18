@@ -88,13 +88,18 @@ def _classify_request_error(
 
 
 def _create_tion_api(email: str, password: str) -> TionApi:
-    """Create TionApi tolerating minor signature drift between versions."""
+    """Create TionApi tolerating minor signature drift between versions.
+
+    Per Phase 0: the constructor is silent on auth/network failures and
+    sets `api.authorization = None` in both cases. The caller must probe.
+    """
     kwargs = dict(auth_fname=None, min_update_interval_sec=10)
 
     try:
         try:
             api = TionApi(email, password, **kwargs)
         except TypeError:
+            # Older/newer signature without kwargs.
             api = TionApi(email, password)
     except requests.exceptions.HTTPError as err:
         raise _classify_request_error(err)(str(err)) from err
@@ -111,7 +116,10 @@ def _create_tion_api(email: str, password: str) -> TionApi:
 
 
 def _load_device(device) -> None:
-    """Call `device.load(force=False)` with signature fallback."""
+    """Call `device.load(force=False)` with signature fallback.
+
+    Handles older `tion` versions whose `load()` does not accept `force`.
+    """
     try:
         device.load(force=False)
     except TypeError:
@@ -127,8 +135,14 @@ def _load_zone(zone) -> None:
 
 
 def _safe_attr(obj: Any, name: str, default: Any = None) -> Any:
-    """Read an attribute defensively — catches both missing attrs and
-    exceptions raised by @property getters."""
+    """Read an attribute defensively.
+
+    `getattr(obj, name, default)` catches `AttributeError` on missing
+    attributes but does NOT catch exceptions raised by `@property`
+    getters. Here we wrap the whole read in `try/except Exception` —
+    a broken property no longer sinks the whole device; the field
+    just becomes `default` and a debug line is logged.
+    """
     try:
         return getattr(obj, name, default)
     except Exception as err:  # noqa: BLE001
@@ -144,7 +158,13 @@ def _safe_attr(obj: Any, name: str, default: Any = None) -> Any:
 def remove_entities_for_guids(
     hass: HomeAssistant, entry: ConfigEntry, guids: set[str]
 ) -> None:
-    """Remove all entities registered for the given device guids."""
+    """Remove all entities registered for the given device guids.
+
+    Called from platform listeners when a device disappears from the
+    account. `entity_registry.async_remove` removes the entity from the
+    registry and from its platform; unique_id prefix is used to match
+    entities (guid appears in unique_id per entity-naming convention).
+    """
     if not guids:
         return
     from homeassistant.helpers import entity_registry as er  # local import
@@ -167,7 +187,16 @@ def remove_entities_for_guids(
 
 
 class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
-    """Polls the Tion cloud and normalizes data for entities."""
+    """Polls the Tion cloud and normalizes data for entities.
+
+    Also owns the device-level lock that serializes cloud I/O between
+    the polling loop and entity service calls. The `tion` library
+    mutates live objects (setattr + send) with no internal
+    synchronisation, so concurrent reads (`device.load`) and writes
+    (`setattr` + `send`) on the same object would interleave
+    `setattr`-ed values with fresh cloud data. A single asyncio.Lock
+    per config entry serializes both paths.
+    """
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self._configured_interval = _resolve_interval(entry)
@@ -197,7 +226,12 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     @property
     def lock(self) -> asyncio.Lock:
-        """Lock covering cloud I/O on this config entry's devices."""
+        """Lock covering any cloud I/O on this config entry's devices.
+
+        Callers must release before triggering a coordinator refresh —
+        `_async_update_data` itself takes this lock, so holding it while
+        awaiting `async_refresh()` would deadlock.
+        """
         return self._lock
 
     # --- Interval control -----------------------------------------------
@@ -205,7 +239,8 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     def set_update_interval(self, seconds: int) -> None:
         """Apply a new interval without recreating the coordinator.
 
-        Resets any active rate-limit backoff — user-configured value
+        seconds == 0 disables periodic polling (update_interval = None).
+        Resets any active rate-limit backoff — a user-configured value
         always takes immediate effect.
         """
         self._configured_interval = int(seconds)
@@ -219,6 +254,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     # --- Accessors ------------------------------------------------------
     def get_device(self, guid: str) -> Breezer | MagicAir | None:
+        """Return the live library object for a guid (for send())."""
         return self._devices.get(guid)
 
     def record_last_nonzero(
@@ -229,6 +265,12 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         speed_min_set: int | None = None,
         speed_max_set: int | None = None,
     ) -> None:
+        """Remember last non-zero values for later `turn_on` restore.
+
+        Only positive values are remembered — zero means "explicitly
+        cleared" (e.g. by `turn_off`) and must not overwrite a previous
+        non-zero value.
+        """
         if speed is not None and speed > 0:
             self._last_nonzero_speed[guid] = speed
         if speed_min_set is not None and speed_min_set > 0:
@@ -247,6 +289,8 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     # --- Update cycle ---------------------------------------------------
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
+        # Take the device lock around the whole cloud poll — see class
+        # docstring for rationale.
         async with self._lock:
             try:
                 result = await asyncio.wait_for(
@@ -261,6 +305,11 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     "Cloud poll timed out after %.1fs",
                     CLOUD_IO_TIMEOUT,
                 )
+                # Note: the executor job is NOT cancellable; it will
+                # finish in the background. The lock is released via
+                # `async with` exit, so a new poll can start. `tion`
+                # itself uses wait_for_task(5s) for send(), so a truly
+                # hung thread should resolve shortly after.
                 self._register_failure_and_maybe_reauth(err)
                 raise UpdateFailed("Cloud I/O timeout") from err
             except _TionAuthError as err:
@@ -269,13 +318,20 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 self._reauth_initiated = True
                 raise ConfigEntryAuthFailed(str(err)) from err
             except _TionRateLimitedError as err:
-                self.last_error = str(err)
+                # Rate-limited — bump the polling interval via backoff,
+                # but do NOT count toward re-auth threshold (this is not
+                # an auth failure).
+                self.last_error = (
+                    f"Rate limited by cloud "
+                    f"(retry_after={err.retry_after})"
+                    if err.retry_after is not None
+                    else str(err)
+                )
                 _LOGGER.warning(
                     "Cloud rate-limited the poll (retry_after=%s)",
                     err.retry_after,
                 )
                 self._apply_backoff(err.retry_after)
-                # Not a reauth case — do NOT bump _consecutive_failures
                 raise UpdateFailed(str(err)) from err
             except _TionNetworkError as err:
                 self.last_error = str(err)
@@ -321,7 +377,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Extend polling interval on 429.
 
         * Retry-After header, if present, is respected (as a floor).
-        * Otherwise interval doubles per consecutive 429.
+        * Otherwise the interval doubles per consecutive 429.
         * Capped at `CLOUD_BACKOFF_MAX_MULTIPLIER × configured` and at
           `CLOUD_BACKOFF_MAX_INTERVAL` seconds.
         * If periodic polling is disabled (`_configured_interval == 0`),
@@ -356,7 +412,14 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
 
     def _register_failure_and_maybe_reauth(self, err: Exception) -> None:
-        """After N consecutive failures, open the reauth flow once."""
+        """Track consecutive failures; trigger re-auth at threshold.
+
+        Only used for failures we could not definitively classify as
+        auth. If `CLOUD_AUTH_RETRY_THRESHOLD` consecutive failures occur,
+        we ask HA to open the re-auth flow once (the user may still have
+        a network problem, in which case they will close the dialog and
+        retry later; without this call there would be no UI path at all).
+        """
         self._consecutive_failures += 1
         if self._consecutive_failures < CLOUD_AUTH_RETRY_THRESHOLD:
             return
@@ -433,6 +496,8 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
 
         if not ok:
+            # Per Phase 0: `get_data() == False` on BOTH auth and network
+            # failure. Probe cloud reachability to classify.
             probe = probe_cloud_auth()
             _LOGGER.warning(
                 "Cloud get_data failed; probe=%s detail=%r",
@@ -467,9 +532,15 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             if not isinstance(device, Breezer):
                 continue
 
+            # Per-device try/except: one bad device must not stop the
+            # whole poll. Log warning (visible at default level) so the
+            # offending device is identifiable.
             try:
                 _load_device(device)
 
+                # guid is required for keying — skip the whole device if
+                # it's missing. All other fields are read via _safe_attr
+                # so a missing attribute becomes None instead of raising.
                 guid = _safe_attr(device, "guid")
                 if not guid:
                     _LOGGER.warning(
@@ -642,6 +713,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             len(magicairs),
         )
 
+        # Drop cached state for devices that disappeared since last poll.
         self._cleanup_stale(result)
 
         return result

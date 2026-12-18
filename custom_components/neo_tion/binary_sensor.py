@@ -1,6 +1,7 @@
 """Binary sensor platform for neo_tion."""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from homeassistant.components.binary_sensor import (
@@ -14,7 +15,21 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import NeoTionCoordinator
+from .coordinator import (
+    NeoTionCoordinator,
+    remove_entities_for_guids,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _breezer_guids(coordinator: NeoTionCoordinator) -> set[str]:
+    """Return set of breezer guids currently present in coordinator.data."""
+    return {
+        guid
+        for guid, data in (coordinator.data or {}).items()
+        if data.get("device_type") == "breezer"
+    }
 
 
 async def async_setup_entry(
@@ -24,12 +39,38 @@ async def async_setup_entry(
 ) -> None:
     coordinator: NeoTionCoordinator = entry.runtime_data
 
-    entities = [
+    known_guids = _breezer_guids(coordinator)
+    async_add_entities(
         NeoTionFilterBinarySensor(coordinator, guid)
-        for guid, data in coordinator.data.items()
-        if data.get("device_type") == "breezer"
-    ]
-    async_add_entities(entities)
+        for guid in known_guids
+    )
+
+    def _handle_device_set_change() -> None:
+        nonlocal known_guids
+        current = _breezer_guids(coordinator)
+        added = current - known_guids
+        removed = known_guids - current
+
+        if added:
+            known_guids = known_guids | added
+            _LOGGER.debug(
+                "New breezer(s) discovered for binary_sensors: %s", added
+            )
+            async_add_entities(
+                NeoTionFilterBinarySensor(coordinator, guid)
+                for guid in added
+            )
+
+        if removed:
+            known_guids = known_guids - removed
+            _LOGGER.debug(
+                "Breezer(s) disappeared for binary_sensors: %s", removed
+            )
+            remove_entities_for_guids(hass, entry, removed)
+
+    entry.async_on_unload(
+        coordinator.async_add_listener(_handle_device_set_change)
+    )
 
 
 class NeoTionFilterBinarySensor(
@@ -48,7 +89,7 @@ class NeoTionFilterBinarySensor(
 
     @property
     def _data(self) -> dict[str, Any]:
-        return self.coordinator.data.get(self._guid, {})
+        return (self.coordinator.data or {}).get(self._guid, {})
 
     @property
     def device_info(self) -> DeviceInfo:

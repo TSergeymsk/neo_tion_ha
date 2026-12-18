@@ -1,6 +1,7 @@
 """Climate platform for neo_tion."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -22,8 +23,11 @@ from homeassistant.helpers.entity_platform import (
 )
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
-from .coordinator import NeoTionCoordinator
+from .const import CLOUD_IO_TIMEOUT, DOMAIN
+from .coordinator import (
+    NeoTionCoordinator,
+    remove_entities_for_guids,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +49,15 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
+def _breezer_guids(coordinator: NeoTionCoordinator) -> set[str]:
+    """Return set of breezer guids currently present in coordinator.data."""
+    return {
+        guid
+        for guid, data in (coordinator.data or {}).items()
+        if data.get("device_type") == "breezer"
+    }
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -52,13 +65,44 @@ async def async_setup_entry(
 ) -> None:
     coordinator: NeoTionCoordinator = entry.runtime_data
 
-    entities = [
-        NeoTionClimate(coordinator, guid)
-        for guid, data in coordinator.data.items()
-        if data.get("device_type") == "breezer"
-    ]
-    async_add_entities(entities)
+    # Initial snapshot — adding entities now.
+    known_guids = _breezer_guids(coordinator)
+    async_add_entities(
+        NeoTionClimate(coordinator, guid) for guid in known_guids
+    )
 
+    # Dynamic add/remove listener — handles new devices appearing in the
+    # account (without reload) and disappearing devices (removed from
+    # entity registry so they don't linger as unavailable).
+    def _handle_device_set_change() -> None:
+        nonlocal known_guids
+        current = _breezer_guids(coordinator)
+        added = current - known_guids
+        removed = known_guids - current
+
+        if added:
+            known_guids = known_guids | added
+            _LOGGER.debug(
+                "New breezer(s) discovered: %s — adding climate entities",
+                added,
+            )
+            async_add_entities(
+                NeoTionClimate(coordinator, guid) for guid in added
+            )
+
+        if removed:
+            known_guids = known_guids - removed
+            _LOGGER.debug(
+                "Breezer(s) disappeared: %s — removing entities",
+                removed,
+            )
+            remove_entities_for_guids(hass, entry, removed)
+
+    entry.async_on_unload(
+        coordinator.async_add_listener(_handle_device_set_change)
+    )
+
+    # Entity services (per platform).
     platform = async_get_current_platform()
 
     platform.async_register_entity_service(
@@ -122,7 +166,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     # --- Identity --------------------------------------------------------
     @property
     def _data(self) -> dict[str, Any]:
-        return self.coordinator.data.get(self._guid, {})
+        return (self.coordinator.data or {}).get(self._guid, {})
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -303,10 +347,22 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         )
 
         for attempt in (1, 2):
-            async with self.coordinator.lock:
-                ok = await self.hass.async_add_executor_job(
-                    self._apply_zone_sync, want_mode, want_co2
+            ok = False
+            try:
+                async with self.coordinator.lock:
+                    ok = await asyncio.wait_for(
+                        self.hass.async_add_executor_job(
+                            self._apply_zone_sync, want_mode, want_co2
+                        ),
+                        timeout=CLOUD_IO_TIMEOUT,
+                    )
+            except asyncio.TimeoutError:
+                _LOGGER.warning(
+                    "set_zone: cloud I/O timeout after %.1fs for %s",
+                    CLOUD_IO_TIMEOUT,
+                    self._guid,
                 )
+
             await self.coordinator.async_refresh()
 
             if not self.coordinator.last_update_success:
@@ -321,7 +377,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
                 if not ok:
                     _LOGGER.info(
                         "set_zone: send returned False but state matches "
-                        "(task timeout, change applied) for %s",
+                        "(task timeout / cloud I/O timeout) for %s",
                         self._guid,
                     )
                 return
@@ -425,10 +481,24 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         )
 
         for attempt in (1, 2):
-            async with self.coordinator.lock:
-                ok = await self.hass.async_add_executor_job(
-                    self._apply_changes_sync, gate_changed, changes
+            ok = False
+            try:
+                async with self.coordinator.lock:
+                    ok = await asyncio.wait_for(
+                        self.hass.async_add_executor_job(
+                            self._apply_changes_sync,
+                            gate_changed,
+                            changes,
+                        ),
+                        timeout=CLOUD_IO_TIMEOUT,
+                    )
+            except asyncio.TimeoutError:
+                _LOGGER.warning(
+                    "set_breezer: cloud I/O timeout after %.1fs for %s",
+                    CLOUD_IO_TIMEOUT,
+                    self._guid,
                 )
+
             await self.coordinator.async_refresh()
 
             if not self.coordinator.last_update_success:
@@ -443,7 +513,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
                 if not ok:
                     _LOGGER.info(
                         "set_breezer: send returned False but state matches "
-                        "(task timeout, change applied) for %s",
+                        "(task timeout / cloud I/O timeout) for %s",
                         self._guid,
                     )
                 return
@@ -523,7 +593,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             )
             return False
 
-        # Before-state for diagnostic: what the object held BEFORE mutation.
         try:
             before_zone = {
                 "mode": getattr(zone, "mode", "<missing>"),
@@ -546,14 +615,12 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
                 zone.target_co2 = int(target_co2)
             ok = bool(zone.send())
 
-            # Post-send state: proves what the object held at send() time.
-            # `tion` builds the HTTP payload from these attributes, so if
-            # post_send['target_co2'] == 21 while cloud returns 22 → cloud
-            # normalized. If post_send shows 22 → `tion` rewrote it.
             try:
                 post_zone = {
                     "mode": getattr(zone, "mode", "<missing>"),
-                    "target_co2": getattr(zone, "target_co2", "<missing>"),
+                    "target_co2": getattr(
+                        zone, "target_co2", "<missing>"
+                    ),
                 }
             except Exception as err:  # noqa: BLE001
                 post_zone = {"<read error>": str(err)}
@@ -573,10 +640,24 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     async def _apply_changes(
         self, *, require_manual_zone: bool = False, **changes: Any
     ) -> None:
-        async with self.coordinator.lock:
-            ok = await self.hass.async_add_executor_job(
-                self._apply_changes_sync, require_manual_zone, changes
+        try:
+            async with self.coordinator.lock:
+                ok = await asyncio.wait_for(
+                    self.hass.async_add_executor_job(
+                        self._apply_changes_sync,
+                        require_manual_zone,
+                        changes,
+                    ),
+                    timeout=CLOUD_IO_TIMEOUT,
+                )
+        except asyncio.TimeoutError:
+            _LOGGER.warning(
+                "apply_changes: cloud I/O timeout after %.1fs for %s",
+                CLOUD_IO_TIMEOUT,
+                self._guid,
             )
+            ok = False
+
         if not ok:
             _LOGGER.warning(
                 "Failed to apply changes to %s: %s",
@@ -590,7 +671,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     ) -> bool:
         device = self.coordinator.get_device(self._guid)
         if device is None:
-            _LOGGER.debug(
+            _LOGGER.warning(
                 "Device %s not found in coordinator — skipping send",
                 self._guid,
             )
@@ -626,7 +707,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
                     )
                     return False
 
-        # Before-state for the fields we're about to mutate.
         before_state: dict[str, Any] = {}
         for key in changes:
             if key == "is_on":
@@ -667,10 +747,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             _LOGGER.error("Device send raised for %s: %s", self._guid, err)
             return False
 
-        # Post-send state: proves what the object held at send() time.
-        # If post_send['t_set'] == 21 while the cloud returns 22 → cloud
-        # normalized/rejected our value. If post_send shows 22 → `tion`
-        # rewrote our setattr internally.
         try:
             post_state = {
                 k: getattr(device, k, "<missing>") for k in applied.keys()

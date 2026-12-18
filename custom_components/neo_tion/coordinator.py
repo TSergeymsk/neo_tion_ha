@@ -19,6 +19,7 @@ from tion import Breezer, MagicAir, TionApi
 
 from .const import (
     CLOUD_AUTH_RETRY_THRESHOLD,
+    CLOUD_IO_TIMEOUT,
     CONF_EMAIL,
     CONF_PASSWORD,
     CONF_SCAN_INTERVAL,
@@ -77,7 +78,6 @@ def _create_tion_api(email: str, password: str) -> TionApi:
     except requests.exceptions.RequestException as err:
         raise _TionNetworkError(str(err)) from err
 
-    # Authorization may be None after a silent failure — log for visibility.
     if getattr(api, "authorization", None) is None:
         _LOGGER.debug(
             "TionApi created but api.authorization is None — "
@@ -85,6 +85,56 @@ def _create_tion_api(email: str, password: str) -> TionApi:
             "the upcoming get_data() + probe will classify it"
         )
     return api
+
+
+def _load_device(device) -> None:
+    """Call `device.load(force=False)` with signature fallback.
+
+    Handles older `tion` versions whose `load()` does not accept `force`.
+    """
+    try:
+        device.load(force=False)
+    except TypeError:
+        device.load()
+
+
+def _load_zone(zone) -> None:
+    """Call `zone.load(force=False)` with signature fallback."""
+    try:
+        zone.load(force=False)
+    except TypeError:
+        zone.load()
+
+
+def remove_entities_for_guids(
+    hass: HomeAssistant, entry: ConfigEntry, guids: set[str]
+) -> None:
+    """Remove all entities registered for the given device guids.
+
+    Called from platform listeners when a device disappears from the
+    account. `entity_registry.async_remove` removes the entity from the
+    registry and from its platform; unique_id prefix is used to match
+    entities (guid appears in unique_id per entity-naming convention).
+    """
+    if not guids:
+        return
+    from homeassistant.helpers import entity_registry as er  # local import
+
+    ent_reg = er.async_get(hass)
+    prefixes = tuple(f"{DOMAIN}_{guid}_" for guid in guids)
+
+    for entity in list(ent_reg.entities.values()):
+        if entity.platform != DOMAIN:
+            continue
+        if entity.config_entry_id != entry.entry_id:
+            continue
+        if entity.unique_id.startswith(prefixes):
+            _LOGGER.debug(
+                "Removing entity %s (unique_id=%s) — device guid gone",
+                entity.entity_id,
+                entity.unique_id,
+            )
+            ent_reg.async_remove(entity.entity_id)
 
 
 class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
@@ -138,9 +188,25 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         async with self._lock:
             try:
-                result = await self.hass.async_add_executor_job(
-                    self._fetch_data_sync
+                result = await asyncio.wait_for(
+                    self.hass.async_add_executor_job(
+                        self._fetch_data_sync
+                    ),
+                    timeout=CLOUD_IO_TIMEOUT,
                 )
+            except asyncio.TimeoutError as err:
+                self.last_error = "Cloud I/O timeout"
+                _LOGGER.warning(
+                    "Cloud poll timed out after %.1fs",
+                    CLOUD_IO_TIMEOUT,
+                )
+                # Note: the executor job is NOT cancellable; it will
+                # finish in the background. The lock is released via
+                # `async with` exit, so a new poll can start. `tion`
+                # itself uses wait_for_task(5s) for send(), so a truly
+                # hung thread should resolve shortly after.
+                self._register_failure_and_maybe_reauth(err)
+                raise UpdateFailed("Cloud I/O timeout") from err
             except _TionAuthError as err:
                 self.last_error = str(err)
                 self._consecutive_failures += 1
@@ -252,76 +318,89 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             if not isinstance(device, Breezer):
                 continue
 
-            device.load(force=False)
+            # Per-device try/except: one bad device must not stop the
+            # whole poll. Log warning (visible at default level) so the
+            # offending device is identifiable.
+            try:
+                _load_device(device)
 
-            guid = device.guid
-            self._devices[guid] = device
+                guid = device.guid
+                self._devices[guid] = device
 
-            zone = getattr(device, "zone", None)
-            zone_mode: str | None = None
-            zone_guid: str | None = None
-            target_co2: int | None = None
-            if zone is not None:
-                try:
-                    zone.load(force=False)
-                    zone_mode = zone.mode
-                    target_co2 = zone.target_co2
-                    zone_guid = zone.guid
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug(
-                        "Zone load failed for %s: %s", guid, err
-                    )
+                zone = getattr(device, "zone", None)
+                zone_mode: str | None = None
+                zone_guid: str | None = None
+                target_co2: int | None = None
+                if zone is not None:
+                    try:
+                        _load_zone(zone)
+                        zone_mode = zone.mode
+                        target_co2 = zone.target_co2
+                        zone_guid = zone.guid
+                    except Exception as err:  # noqa: BLE001
+                        _LOGGER.debug(
+                            "Zone load failed for %s: %s", guid, err
+                        )
 
-            speed = device.speed or 0
-            if speed > 0:
-                self._last_nonzero_speed[guid] = speed
+                speed = device.speed or 0
+                if speed > 0:
+                    self._last_nonzero_speed[guid] = speed
 
-            _LOGGER.debug(
-                "BREEZER %r (%s): "
-                "is_on=%s speed=%s speed_min_set=%s speed_max_set=%s "
-                "speed_limit=%s t_set=%s t_in=%s t_out=%s "
-                "heater_enabled=%s gate=%s "
-                "zone_mode=%s zone_guid=%s target_co2=%s "
-                "filter_need_replace=%s",
-                device.name,
-                guid,
-                device.is_on,
-                speed,
-                device.speed_min_set,
-                device.speed_max_set,
-                device.speed_limit,
-                device.t_set,
-                device.t_in,
-                device.t_out,
-                device.heater_enabled,
-                device.gate,
-                zone_mode,
-                zone_guid,
-                target_co2,
-                device.filter_need_replace,
-            )
+                _LOGGER.debug(
+                    "BREEZER %r (%s): "
+                    "is_on=%s speed=%s speed_min_set=%s speed_max_set=%s "
+                    "speed_limit=%s t_set=%s t_in=%s t_out=%s "
+                    "heater_enabled=%s gate=%s "
+                    "zone_mode=%s zone_guid=%s target_co2=%s "
+                    "filter_need_replace=%s",
+                    device.name,
+                    guid,
+                    device.is_on,
+                    speed,
+                    device.speed_min_set,
+                    device.speed_max_set,
+                    device.speed_limit,
+                    device.t_set,
+                    device.t_in,
+                    device.t_out,
+                    device.heater_enabled,
+                    device.gate,
+                    zone_mode,
+                    zone_guid,
+                    target_co2,
+                    device.filter_need_replace,
+                )
 
-            result[guid] = {
-                "device_type": "breezer",
-                "name": device.name,
-                "is_on": device.is_on,
-                "speed": speed,
-                "t_set": device.t_set,
-                "heater_enabled": device.heater_enabled,
-                "gate": device.gate,
-                "t_in": device.t_in,
-                "t_out": device.t_out,
-                "filter_need_replace": device.filter_need_replace,
-                "zone_mode": zone_mode,
-                "zone_guid": zone_guid,
-                "target_co2": target_co2,
-                "speed_min_set": device.speed_min_set,
-                "speed_max_set": device.speed_max_set,
-                "t_min": device.t_min,
-                "t_max": device.t_max,
-                "speed_limit": device.speed_limit,
-                "last_nonzero_speed": self.get_last_nonzero_speed(guid),
-            }
+                result[guid] = {
+                    "device_type": "breezer",
+                    "name": device.name,
+                    "is_on": device.is_on,
+                    "speed": speed,
+                    "t_set": device.t_set,
+                    "heater_enabled": device.heater_enabled,
+                    "gate": device.gate,
+                    "t_in": device.t_in,
+                    "t_out": device.t_out,
+                    "filter_need_replace": device.filter_need_replace,
+                    "zone_mode": zone_mode,
+                    "zone_guid": zone_guid,
+                    "target_co2": target_co2,
+                    "speed_min_set": device.speed_min_set,
+                    "speed_max_set": device.speed_max_set,
+                    "t_min": device.t_min,
+                    "t_max": device.t_max,
+                    "speed_limit": device.speed_limit,
+                    "last_nonzero_speed": self.get_last_nonzero_speed(
+                        guid
+                    ),
+                }
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Failed to load breezer %s: %s",
+                    getattr(device, "guid", "<unknown>"),
+                    err,
+                )
+                continue
 
         # --- MagicAir sensors ------------------------------------------
         try:
@@ -336,29 +415,38 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             if not isinstance(device, MagicAir):
                 continue
 
-            device.load(force=False)
-            guid = device.guid
-            self._devices[guid] = device
+            try:
+                _load_device(device)
+                guid = device.guid
+                self._devices[guid] = device
 
-            _LOGGER.debug(
-                "MAGICAIR %r (%s): co2=%s temperature=%s humidity=%s",
-                device.name,
-                guid,
-                device.co2,
-                device.temperature,
-                device.humidity,
-            )
+                _LOGGER.debug(
+                    "MAGICAIR %r (%s): co2=%s temperature=%s humidity=%s",
+                    device.name,
+                    guid,
+                    device.co2,
+                    device.temperature,
+                    device.humidity,
+                )
 
-            result[guid] = {
-                "device_type": "magicair",
-                "name": device.name,
-                "co2": device.co2,
-                "temperature": device.temperature,
-                "humidity": device.humidity,
-            }
+                result[guid] = {
+                    "device_type": "magicair",
+                    "name": device.name,
+                    "co2": device.co2,
+                    "temperature": device.temperature,
+                    "humidity": device.humidity,
+                }
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Failed to load MagicAir %s: %s",
+                    getattr(device, "guid", "<unknown>"),
+                    err,
+                )
+                continue
 
         _LOGGER.debug(
-            "Cloud poll complete: %d device(s) total (%d breezer, %d MagicAir)",
+            "Cloud poll complete: %d device(s) total "
+            "(%d breezer, %d MagicAir)",
             len(result),
             len(breezers),
             len(magicairs),

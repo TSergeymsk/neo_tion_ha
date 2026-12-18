@@ -1,6 +1,7 @@
 """Sensor platform for neo_tion."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -17,7 +18,12 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import NeoTionCoordinator
+from .coordinator import (
+    NeoTionCoordinator,
+    remove_entities_for_guids,
+)
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -145,6 +151,30 @@ MAGICAIR_SENSORS: tuple[SensorSpec, ...] = (
 )
 
 
+def _entities_for_device(
+    coordinator: NeoTionCoordinator, guid: str, device_type: str
+) -> list["NeoTionSensor"]:
+    """Build sensor entities for a single device."""
+    if device_type == "breezer":
+        specs = BREEZER_SENSORS
+    elif device_type == "magicair":
+        specs = MAGICAIR_SENSORS
+    else:
+        return []
+    return [NeoTionSensor(coordinator, guid, spec) for spec in specs]
+
+
+def _known_guids(
+    coordinator: NeoTionCoordinator,
+) -> dict[str, str]:
+    """Return {guid: device_type} for all devices in coordinator.data."""
+    return {
+        guid: data.get("device_type")
+        for guid, data in (coordinator.data or {}).items()
+        if data.get("device_type") in ("breezer", "magicair")
+    }
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -152,17 +182,62 @@ async def async_setup_entry(
 ) -> None:
     coordinator: NeoTionCoordinator = entry.runtime_data
 
+    known = _known_guids(coordinator)
     entities: list[NeoTionSensor] = []
-    for guid, data in coordinator.data.items():
-        dtype = data.get("device_type")
-        if dtype == "magicair":
-            for spec in MAGICAIR_SENSORS:
-                entities.append(NeoTionSensor(coordinator, guid, spec))
-        elif dtype == "breezer":
-            for spec in BREEZER_SENSORS:
-                entities.append(NeoTionSensor(coordinator, guid, spec))
-
+    for guid, device_type in known.items():
+        entities.extend(_entities_for_device(coordinator, guid, device_type))
     async_add_entities(entities)
+
+    def _handle_device_set_change() -> None:
+        nonlocal known
+        current = _known_guids(coordinator)
+        current_set = set(current.keys())
+        known_set = set(known.keys())
+
+        added = current_set - known_set
+        removed = known_set - current_set
+
+        if added:
+            _LOGGER.debug(
+                "New device(s) discovered for sensors: %s",
+                {guid: current[guid] for guid in added},
+            )
+            new_entities: list[NeoTionSensor] = []
+            for guid in added:
+                new_entities.extend(
+                    _entities_for_device(
+                        coordinator, guid, current[guid]
+                    )
+                )
+            async_add_entities(new_entities)
+            for guid in added:
+                known[guid] = current[guid]
+
+        if removed:
+            _LOGGER.debug(
+                "Device(s) disappeared for sensors: %s", removed
+            )
+            remove_entities_for_guids(hass, entry, removed)
+            for guid in removed:
+                known.pop(guid, None)
+
+        # device_type change for existing guid — rare, but possible if
+        # the cloud reclassifies a device; not handled (would require
+        # removing and recreating with different spec set). Log for
+        # visibility.
+        for guid in current_set & known_set:
+            if current[guid] != known[guid]:
+                _LOGGER.warning(
+                    "Device %s changed type %s → %s; "
+                    "entities not regenerated until reload",
+                    guid,
+                    known[guid],
+                    current[guid],
+                )
+
+    entry.async_on_unload(
+        coordinator.async_add_listener(_handle_device_set_change)
+    )
 
 
 class NeoTionSensor(CoordinatorEntity[NeoTionCoordinator], SensorEntity):
@@ -194,7 +269,7 @@ class NeoTionSensor(CoordinatorEntity[NeoTionCoordinator], SensorEntity):
 
     @property
     def _data(self) -> dict[str, Any]:
-        return self.coordinator.data.get(self._guid, {})
+        return (self.coordinator.data or {}).get(self._guid, {})
 
     @property
     def device_info(self) -> DeviceInfo:

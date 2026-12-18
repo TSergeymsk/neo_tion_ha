@@ -25,16 +25,13 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
 )
+from .probe import probe_cloud_auth
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class _TionAuthError(Exception):
-    """Cloud rejected credentials (401/403 or equivalent).
-
-    Distinct from `_TionNetworkError` — the caller (config flow or
-    coordinator) uses this to decide whether to show a re-auth prompt.
-    """
+    """Cloud rejected credentials."""
 
 
 class _TionNetworkError(Exception):
@@ -54,14 +51,7 @@ def _resolve_interval(entry: ConfigEntry) -> int:
 def _classify_request_error(
     err: requests.exceptions.RequestException,
 ) -> type[Exception]:
-    """Return `_TionAuthError` for 401/403, `_TionNetworkError` otherwise.
-
-    This is the only place where we can distinguish auth-failure from
-    network-failure given `tion`'s API: the library swallows HTTP errors
-    and returns False from `get_data`. The only signals available are
-    exceptions propagated from `requests` (if the library doesn't catch
-    them) and — as a fallback — our own reachability probe.
-    """
+    """Return `_TionAuthError` for 401/403, `_TionNetworkError` otherwise."""
     response = getattr(err, "response", None)
     status = getattr(response, "status_code", None)
     if status in (401, 403):
@@ -69,45 +59,36 @@ def _classify_request_error(
     return _TionNetworkError
 
 
-def _cloud_reachable() -> bool:
-    """Quick reachability probe used only to disambiguate failures.
-
-    Returns True if `api2.magicair.tion.ru` responds with any HTTP code
-    below 500 within 5 seconds. Never raises.
-    """
-    try:
-        r = requests.head("https://api2.magicair.tion.ru/", timeout=5)
-        return r.status_code < 500
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def _create_tion_api(email: str, password: str) -> TionApi:
     """Create TionApi tolerating minor signature drift between versions.
 
-    Raises `_TionAuthError` if the library surfaces 401/403 directly,
-    `_TionNetworkError` for other HTTP errors (the caller decides).
+    Per Phase 0: the constructor is silent on auth/network failures and
+    sets `api.authorization = None` in both cases. The caller must probe.
     """
     kwargs = dict(auth_fname=None, min_update_interval_sec=10)
 
     try:
         try:
-            return TionApi(email, password, **kwargs)
+            api = TionApi(email, password, **kwargs)
         except TypeError:
-            # Older/newer signature without kwargs
-            return TionApi(email, password)
+            api = TionApi(email, password)
     except requests.exceptions.HTTPError as err:
         raise _classify_request_error(err)(str(err)) from err
     except requests.exceptions.RequestException as err:
         raise _TionNetworkError(str(err)) from err
 
+    # Authorization may be None after a silent failure — log for visibility.
+    if getattr(api, "authorization", None) is None:
+        _LOGGER.debug(
+            "TionApi created but api.authorization is None — "
+            "the library swallowed an auth/network failure; "
+            "the upcoming get_data() + probe will classify it"
+        )
+    return api
+
 
 class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
-    """Polls the Tion cloud and normalizes data for entities.
-
-    Owns the per-entry `asyncio.Lock` that serializes cloud I/O between
-    the polling loop and entity service calls.
-    """
+    """Polls the Tion cloud and normalizes data for entities."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         interval = _resolve_interval(entry)
@@ -126,7 +107,6 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.last_error: str | None = None
         self._lock = asyncio.Lock()
 
-        # Re-auth bookkeeping.
         self._consecutive_failures = 0
         self._reauth_initiated = False
 
@@ -138,7 +118,6 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     # --- Interval control -----------------------------------------------
     @callback
     def set_update_interval(self, seconds: int) -> None:
-        """Apply a new interval without recreating the coordinator."""
         if seconds > 0:
             self.update_interval = timedelta(seconds=seconds)
         else:
@@ -163,7 +142,6 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     self._fetch_data_sync
                 )
             except _TionAuthError as err:
-                # Definitive auth failure — HA opens reauth automatically.
                 self.last_error = str(err)
                 self._consecutive_failures += 1
                 self._reauth_initiated = True
@@ -188,21 +166,13 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 self._register_failure_and_maybe_reauth(err)
                 raise UpdateFailed(str(err)) from err
 
-            # Success — reset bookkeeping.
             self._consecutive_failures = 0
             self._reauth_initiated = False
             self.last_error = None
             return result
 
     def _register_failure_and_maybe_reauth(self, err: Exception) -> None:
-        """Track consecutive failures; trigger re-auth at threshold.
-
-        Only used for failures we could not definitively classify as
-        auth. If `CLOUD_AUTH_RETRY_THRESHOLD` consecutive failures occur,
-        we ask HA to open the re-auth flow once (the user may still have
-        a network problem, in which case they will close the dialog and
-        retry later; without this call there would be no UI path at all).
-        """
+        """After N consecutive failures, open the reauth flow once."""
         self._consecutive_failures += 1
         if self._consecutive_failures < CLOUD_AUTH_RETRY_THRESHOLD:
             return
@@ -239,7 +209,6 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         try:
             ok = self._api.get_data(force=True)
         except requests.exceptions.HTTPError as err:
-            # Library surfaced the HTTP error — we can classify.
             raise _classify_request_error(err)(str(err)) from err
         except requests.exceptions.RequestException as err:
             raise _TionNetworkError(str(err)) from err
@@ -252,20 +221,20 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
 
         if not ok:
-            # `tion` returns False for auth failures AND network errors.
-            # Best-effort disambiguation: if the cloud is reachable, treat
-            # as auth failure; otherwise as network.
-            if _cloud_reachable():
-                _LOGGER.warning(
-                    "Cloud get_data failed while cloud is reachable — "
-                    "treating as auth failure"
-                )
+            # Per Phase 0: `get_data() == False` on BOTH auth and network
+            # failure. Probe cloud reachability to classify.
+            is_auth, detail = probe_cloud_auth()
+            _LOGGER.warning(
+                "Cloud get_data failed; probe=%s detail=%r",
+                "auth" if is_auth else "network",
+                detail,
+            )
+            if is_auth:
                 raise _TionAuthError(
-                    "Cloud rejected credentials (get_data returned False "
-                    "while cloud is reachable)"
+                    f"Cloud rejected credentials ({detail})"
                 )
             raise _TionNetworkError(
-                "Failed to fetch data from Tion cloud (network unreachable)"
+                f"Failed to fetch data from Tion cloud ({detail})"
             )
 
         result: dict[str, dict[str, Any]] = {}

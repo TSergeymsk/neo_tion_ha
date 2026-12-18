@@ -18,6 +18,7 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
 )
+from .probe import probe_cloud_auth
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,22 +46,12 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 )
 
 
-def _cloud_reachable() -> bool:
-    """Best-effort reachability probe — same as in coordinator.py.
-
-    Used to disambiguate `get_data() == False` (auth vs network).
-    """
-    try:
-        r = requests.head("https://api2.magicair.tion.ru/", timeout=5)
-        return r.status_code < 500
-    except Exception:  # noqa: BLE001
-        return False
-
-
 async def _validate_credentials(hass, email: str, password: str) -> None:
     """Validate credentials against the Tion cloud.
 
     Raises `_InvalidAuth`, `_CannotConnect`, or `_NoDevicesFound`.
+    Per Phase 0: `tion` swallows auth and network failures alike;
+    classification is done via `probe_cloud_auth()`.
     """
 
     def _sync() -> None:
@@ -72,7 +63,9 @@ async def _validate_credentials(hass, email: str, password: str) -> None:
                 min_update_interval_sec=10,
             )
         except requests.exceptions.HTTPError as err:
-            status = getattr(getattr(err, "response", None), "status_code", None)
+            status = getattr(
+                getattr(err, "response", None), "status_code", None
+            )
             if status in (401, 403):
                 raise _InvalidAuth(str(err)) from err
             raise _CannotConnect(str(err)) from err
@@ -84,7 +77,9 @@ async def _validate_credentials(hass, email: str, password: str) -> None:
         try:
             ok = api.get_data(force=True)
         except requests.exceptions.HTTPError as err:
-            status = getattr(getattr(err, "response", None), "status_code", None)
+            status = getattr(
+                getattr(err, "response", None), "status_code", None
+            )
             if status in (401, 403):
                 raise _InvalidAuth(str(err)) from err
             raise _CannotConnect(str(err)) from err
@@ -92,12 +87,19 @@ async def _validate_credentials(hass, email: str, password: str) -> None:
             raise _CannotConnect(str(err)) from err
 
         if not ok:
-            # Disambiguate: if cloud is reachable, this is auth.
-            if _cloud_reachable():
+            is_auth, detail = probe_cloud_auth()
+            _LOGGER.warning(
+                "Credential validation failed; probe=%s detail=%r",
+                "auth" if is_auth else "network",
+                detail,
+            )
+            if is_auth:
                 raise _InvalidAuth(
-                    "Cloud rejected credentials (get_data returned False)"
+                    f"Cloud rejected credentials ({detail})"
                 )
-            raise _CannotConnect("Failed to fetch data from cloud")
+            raise _CannotConnect(
+                f"Failed to fetch data from cloud ({detail})"
+            )
 
         if not api.get_devices():
             raise _NoDevicesFound()
@@ -167,7 +169,6 @@ class NeoTionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Ask for a new password and re-validate credentials."""
         errors: dict[str, str] = {}
         entry = self.config_entry
 
@@ -205,7 +206,6 @@ class NeoTionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def async_get_options_flow(
         config_entry: config_entries.ConfigEntry,
     ) -> config_entries.OptionsFlow:
-        """Create the options flow."""
         return NeoTionOptionsFlow()
 
 

@@ -17,6 +17,7 @@ from .const import (
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MIN_SCAN_INTERVAL,
 )
 from .probe import probe_cloud_auth
 
@@ -35,13 +36,28 @@ class _NoDevicesFound(Exception):
     """Account contains no devices."""
 
 
+# Shared schema fragments.
+_EMAIL_VALIDATOR = vol.All(
+    str,
+    vol.Match(
+        r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+        msg="Please enter a valid email address",
+    ),
+)
+
+# 0 is allowed (disables polling); otherwise enforce MIN_SCAN_INTERVAL.
+_SCAN_INTERVAL_VALIDATOR = vol.All(
+    vol.Coerce(int),
+    vol.Any(vol.Range(min=MIN_SCAN_INTERVAL), vol.In([0])),
+)
+
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
-        vol.Required(CONF_EMAIL): str,
+        vol.Required(CONF_EMAIL): _EMAIL_VALIDATOR,
         vol.Required(CONF_PASSWORD): str,
         vol.Optional(
             CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL
-        ): vol.All(int, vol.Range(min=0)),
+        ): _SCAN_INTERVAL_VALIDATOR,
     }
 )
 
@@ -50,8 +66,6 @@ async def _validate_credentials(hass, email: str, password: str) -> None:
     """Validate credentials against the Tion cloud.
 
     Raises `_InvalidAuth`, `_CannotConnect`, or `_NoDevicesFound`.
-    Per Phase 0: `tion` swallows auth and network failures alike;
-    classification is done via `probe_cloud_auth()`.
     """
 
     def _sync() -> None:
@@ -82,23 +96,31 @@ async def _validate_credentials(hass, email: str, password: str) -> None:
             )
             if status in (401, 403):
                 raise _InvalidAuth(str(err)) from err
+            if status == 429:
+                raise _CannotConnect(
+                    "Cloud rate-limited the request — try again later"
+                ) from err
             raise _CannotConnect(str(err)) from err
         except requests.exceptions.RequestException as err:
             raise _CannotConnect(str(err)) from err
 
         if not ok:
-            is_auth, detail = probe_cloud_auth()
+            probe = probe_cloud_auth()
             _LOGGER.warning(
                 "Credential validation failed; probe=%s detail=%r",
-                "auth" if is_auth else "network",
-                detail,
+                probe.status,
+                probe.detail,
             )
-            if is_auth:
+            if probe.status == "auth":
                 raise _InvalidAuth(
-                    f"Cloud rejected credentials ({detail})"
+                    f"Cloud rejected credentials ({probe.detail})"
+                )
+            if probe.status == "rate_limited":
+                raise _CannotConnect(
+                    "Cloud rate-limited the request — try again later"
                 )
             raise _CannotConnect(
-                f"Failed to fetch data from cloud ({detail})"
+                f"Failed to fetch data from cloud ({probe.detail})"
             )
 
         if not api.get_devices():
@@ -228,7 +250,7 @@ class NeoTionOptionsFlow(config_entries.OptionsFlow):
             {
                 vol.Optional(
                     CONF_SCAN_INTERVAL, default=current
-                ): vol.All(int, vol.Range(min=0)),
+                ): _SCAN_INTERVAL_VALIDATOR,
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)

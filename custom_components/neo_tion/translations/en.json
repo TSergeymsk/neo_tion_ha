@@ -7,7 +7,7 @@
         "data": {
           "email": "Email",
           "password": "Password",
-          "scan_interval": "Polling interval (seconds, 0 to disable)"
+          "scan_interval": "Polling interval (seconds, minimum 30, or 0 to disable)"
         }
       },
       "reauth_confirm": {
@@ -35,7 +35,7 @@
         "title": "Neo Tion options",
         "description": "How often the integration polls the Tion cloud.",
         "data": {
-          "scan_interval": "Polling interval (seconds, 0 to disable)"
+          "scan_interval": "Polling interval (seconds, minimum 30, or 0 to disable)"
         }
       }
     }

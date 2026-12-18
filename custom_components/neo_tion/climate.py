@@ -23,20 +23,20 @@ from homeassistant.helpers.entity_platform import (
 )
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CLOUD_IO_TIMEOUT, DOMAIN
+from .const import (
+    CLOUD_IO_TIMEOUT,
+    DOMAIN,
+    GATE_TO_SWING,
+    SWING_MODES,
+    SWING_TO_GATE,
+    ZONE_MODES,
+)
 from .coordinator import (
     NeoTionCoordinator,
     remove_entities_for_guids,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-SWING_MODES = ["indoor", "mixed", "outdoor"]
-GATE_TO_SWING = {0: "indoor", 1: "mixed", 2: "outdoor"}
-SWING_TO_GATE = {v: k for k, v in GATE_TO_SWING.items()}
-
-# Zone.mode is "auto" | "manual" per the `tion` spec.
-ZONE_MODES = ["auto", "manual"]
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -207,9 +207,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
 
     @property
     def hvac_action(self) -> HVACAction | None:
-        # `hvac_action` reflects heater state only — the breezer does not
-        # publish whether the target temperature has been reached, so we
-        # cannot distinguish "heating" from "idle". Documented limitation.
         if not self._data.get("is_on"):
             return HVACAction.OFF
         return (
@@ -320,13 +317,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             await self.async_turn_on()
 
     async def async_turn_on(self) -> None:
-        """Turn the device on, restoring previous non-zero min/max.
-
-        `turn_off` zeroes speed + min + max (so cloud's auto algorithm
-        cannot restart the fan). `turn_on` restores all three from the
-        last known non-zero values — otherwise auto-mode would stay
-        disabled (max=0) after OFF→ON.
-        """
         limit = _int_or_none(self._data.get("speed_limit"))
         if limit is None:
             limit = 6
@@ -343,12 +333,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         await self._apply_changes(**changes)
 
     async def async_turn_off(self) -> None:
-        """Turn the device off completely.
-
-        Sends speed=0 plus min/max=0 — the cloud's auto algorithm must
-        not restart the fan when CO2 exceeds the target. `turn_on`
-        restores the previous min/max from `_last_nonzero_*`.
-        """
         await self._apply_changes(
             speed=0,
             speed_min_set=0,
@@ -361,7 +345,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         mode: str | None = None,
         target_co2: int | None = None,
     ) -> None:
-        """Apply zone settings. Missing fields fall back to last poll."""
         raw_params = {"mode": mode, "target_co2": target_co2}
 
         data = self._data
@@ -468,7 +451,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         speed_min_set: int | None = None,
         speed_max_set: int | None = None,
     ) -> None:
-        """Apply breezer settings."""
         raw_params = {
             "speed": speed,
             "t_set": t_set,
@@ -478,7 +460,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             "speed_max_set": speed_max_set,
         }
 
-        # Explicit speed=0 = "turn off": zero min/max if not passed explicitly.
         if speed is not None and speed == 0:
             if speed_min_set is None:
                 speed_min_set = 0
@@ -527,9 +508,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             return
 
         for attempt in (1, 2):
-            # Recompute gate_changed from fresh data every attempt —
-            # previous attempt's refresh may have changed the cloud-side
-            # gate value.
             gate_changed = (
                 "gate" in changes
                 and changes["gate"] != self._data.get("gate")
@@ -588,7 +566,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         )
 
     async def async_apply_force_refresh(self) -> None:
-        """Re-poll the cloud (full account, not targeted)."""
         _LOGGER.debug(
             "CLOUD REQUEST: force_refresh for %s "
             "(full account refresh, not targeted)",
@@ -688,7 +665,12 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             )
             return ok
         except Exception as err:  # noqa: BLE001
-            _LOGGER.error("Zone send raised for %s: %s", self._guid, err)
+            _LOGGER.error(
+                "Zone send raised for %s: %s",
+                self._guid,
+                err,
+                exc_info=True,
+            )
             return False
 
     async def _apply_changes(
@@ -757,7 +739,10 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
                             return False
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.error(
-                        "Zone switch raised for %s: %s", self._guid, err
+                        "Zone switch raised for %s: %s",
+                        self._guid,
+                        err,
+                        exc_info=True,
                     )
                     return False
 
@@ -784,7 +769,11 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
                 applied[key] = value
             except AttributeError as err:
                 _LOGGER.error(
-                    "Cannot set %s on %s: %s", key, self._guid, err
+                    "Cannot set %s on %s: %s",
+                    key,
+                    self._guid,
+                    err,
+                    exc_info=True,
                 )
                 return False
 
@@ -798,7 +787,12 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         try:
             ok = bool(device.send())
         except Exception as err:  # noqa: BLE001
-            _LOGGER.error("Device send raised for %s: %s", self._guid, err)
+            _LOGGER.error(
+                "Device send raised for %s: %s",
+                self._guid,
+                err,
+                exc_info=True,
+            )
             return False
 
         try:

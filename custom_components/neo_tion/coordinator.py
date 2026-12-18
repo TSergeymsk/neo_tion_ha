@@ -19,6 +19,8 @@ from tion import Breezer, MagicAir, TionApi
 
 from .const import (
     CLOUD_AUTH_RETRY_THRESHOLD,
+    CLOUD_BACKOFF_MAX_INTERVAL,
+    CLOUD_BACKOFF_MAX_MULTIPLIER,
     CLOUD_IO_TIMEOUT,
     CONF_EMAIL,
     CONF_PASSWORD,
@@ -39,6 +41,14 @@ class _TionNetworkError(Exception):
     """Cloud unreachable / timed out / 5xx."""
 
 
+class _TionRateLimitedError(Exception):
+    """Cloud returned 429 Too Many Requests."""
+
+    def __init__(self, detail: str, retry_after: int | None = None) -> None:
+        super().__init__(detail)
+        self.retry_after = retry_after
+
+
 def _resolve_interval(entry: ConfigEntry) -> int:
     """Effective interval: options > data > default."""
     return int(
@@ -49,14 +59,31 @@ def _resolve_interval(entry: ConfigEntry) -> int:
     )
 
 
+def _mask_email(email: str | None) -> str:
+    """Mask email for logging: 'a***@domain.com' or '***'."""
+    if not email or "@" not in email:
+        return "***"
+    local, domain = email.split("@", 1)
+    if len(local) <= 1:
+        return f"*@{domain}"
+    return f"{local[0]}***@{domain}"
+
+
 def _classify_request_error(
     err: requests.exceptions.RequestException,
 ) -> type[Exception]:
-    """Return `_TionAuthError` for 401/403, `_TionNetworkError` otherwise."""
+    """Return error class matching HTTP status.
+
+    401/403 → `_TionAuthError`
+    429      → `_TionRateLimitedError`
+    else     → `_TionNetworkError`
+    """
     response = getattr(err, "response", None)
     status = getattr(response, "status_code", None)
     if status in (401, 403):
         return _TionAuthError
+    if status == 429:
+        return _TionRateLimitedError
     return _TionNetworkError
 
 
@@ -100,15 +127,18 @@ def _load_zone(zone) -> None:
 
 
 def _safe_attr(obj: Any, name: str, default: Any = None) -> Any:
-    """Read an attribute defensively.
-
-    `getattr(obj, name, default)` catches `AttributeError` on missing
-    attributes but does NOT catch exceptions raised by properties (e.g.
-    a `@property` that raises inside). For `tion` objects most fields are
-    plain attributes, so `getattr` is sufficient. If a property raises,
-    the enclosing per-device try/except catches it.
-    """
-    return getattr(obj, name, default)
+    """Read an attribute defensively — catches both missing attrs and
+    exceptions raised by @property getters."""
+    try:
+        return getattr(obj, name, default)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug(
+            "Failed to read %s.%s: %s",
+            type(obj).__name__,
+            name,
+            err,
+        )
+        return default
 
 
 def remove_entities_for_guids(
@@ -140,13 +170,17 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     """Polls the Tion cloud and normalizes data for entities."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        interval = _resolve_interval(entry)
+        self._configured_interval = _resolve_interval(entry)
+        self._backoff_multiplier = 1
+
         super().__init__(
             hass,
             _LOGGER,
             name=DOMAIN,
             update_interval=(
-                timedelta(seconds=interval) if interval > 0 else None
+                timedelta(seconds=self._configured_interval)
+                if self._configured_interval > 0
+                else None
             ),
         )
         self.entry = entry
@@ -169,8 +203,17 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     # --- Interval control -----------------------------------------------
     @callback
     def set_update_interval(self, seconds: int) -> None:
-        if seconds > 0:
-            self.update_interval = timedelta(seconds=seconds)
+        """Apply a new interval without recreating the coordinator.
+
+        Resets any active rate-limit backoff — user-configured value
+        always takes immediate effect.
+        """
+        self._configured_interval = int(seconds)
+        self._backoff_multiplier = 1
+        if self._configured_interval > 0:
+            self.update_interval = timedelta(
+                seconds=self._configured_interval
+            )
         else:
             self.update_interval = None
 
@@ -186,7 +229,6 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         speed_min_set: int | None = None,
         speed_max_set: int | None = None,
     ) -> None:
-        """Remember last non-zero values for later `turn_on` restore."""
         if speed is not None and speed > 0:
             self._last_nonzero_speed[guid] = speed
         if speed_min_set is not None and speed_min_set > 0:
@@ -226,6 +268,15 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 self._consecutive_failures += 1
                 self._reauth_initiated = True
                 raise ConfigEntryAuthFailed(str(err)) from err
+            except _TionRateLimitedError as err:
+                self.last_error = str(err)
+                _LOGGER.warning(
+                    "Cloud rate-limited the poll (retry_after=%s)",
+                    err.retry_after,
+                )
+                self._apply_backoff(err.retry_after)
+                # Not a reauth case — do NOT bump _consecutive_failures
+                raise UpdateFailed(str(err)) from err
             except _TionNetworkError as err:
                 self.last_error = str(err)
                 self._register_failure_and_maybe_reauth(err)
@@ -241,15 +292,68 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             except Exception as err:  # noqa: BLE001
                 self.last_error = str(err)
                 _LOGGER.warning(
-                    "Unexpected failure during cloud poll: %r", err
+                    "Unexpected failure during cloud poll: %r",
+                    err,
+                    exc_info=True,
                 )
                 self._register_failure_and_maybe_reauth(err)
                 raise UpdateFailed(str(err)) from err
 
+            # Success — reset failure & backoff bookkeeping.
+            if self._backoff_multiplier > 1:
+                _LOGGER.info(
+                    "Cloud recovered — restoring polling interval to %ds",
+                    self._configured_interval,
+                )
+            self._backoff_multiplier = 1
+            if self._configured_interval > 0:
+                self.update_interval = timedelta(
+                    seconds=self._configured_interval
+                )
+            else:
+                self.update_interval = None
             self._consecutive_failures = 0
             self._reauth_initiated = False
             self.last_error = None
             return result
+
+    def _apply_backoff(self, retry_after: int | None) -> None:
+        """Extend polling interval on 429.
+
+        * Retry-After header, if present, is respected (as a floor).
+        * Otherwise interval doubles per consecutive 429.
+        * Capped at `CLOUD_BACKOFF_MAX_MULTIPLIER × configured` and at
+          `CLOUD_BACKOFF_MAX_INTERVAL` seconds.
+        * If periodic polling is disabled (`_configured_interval == 0`),
+          no backoff is applied — user is driving refreshes manually.
+        """
+        if self._configured_interval <= 0:
+            _LOGGER.warning(
+                "Cloud rate-limited a manual refresh, but periodic "
+                "polling is disabled — no backoff applied"
+            )
+            return
+
+        self._backoff_multiplier = min(
+            self._backoff_multiplier * 2, CLOUD_BACKOFF_MAX_MULTIPLIER
+        )
+        base = max(
+            self._configured_interval,
+            retry_after or 0,
+        )
+        new_interval = min(
+            base * self._backoff_multiplier,
+            CLOUD_BACKOFF_MAX_INTERVAL,
+        )
+        self.update_interval = timedelta(seconds=new_interval)
+        _LOGGER.warning(
+            "Backing off polling to %ds "
+            "(configured %ds, multiplier ×%d, retry_after=%s)",
+            new_interval,
+            self._configured_interval,
+            self._backoff_multiplier,
+            retry_after,
+        )
 
     def _register_failure_and_maybe_reauth(self, err: Exception) -> None:
         """After N consecutive failures, open the reauth flow once."""
@@ -260,10 +364,10 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return
         self._reauth_initiated = True
         _LOGGER.warning(
-            "%d consecutive cloud poll failures for %s — initiating re-auth "
-            "(last error: %s)",
+            "%d consecutive cloud poll failures for %s — initiating "
+            "re-auth (last error: %s)",
             self._consecutive_failures,
-            self.entry.title,
+            _mask_email(self.entry.title),
             err,
         )
         try:
@@ -305,7 +409,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if self._api is None:
             _LOGGER.debug(
                 "Initializing TionApi (email=%s)",
-                self.entry.data[CONF_EMAIL],
+                _mask_email(self.entry.data[CONF_EMAIL]),
             )
             self._api = _create_tion_api(
                 self.entry.data[CONF_EMAIL],
@@ -329,18 +433,23 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
 
         if not ok:
-            is_auth, detail = probe_cloud_auth()
+            probe = probe_cloud_auth()
             _LOGGER.warning(
                 "Cloud get_data failed; probe=%s detail=%r",
-                "auth" if is_auth else "network",
-                detail,
+                probe.status,
+                probe.detail,
             )
-            if is_auth:
+            if probe.status == "auth":
                 raise _TionAuthError(
-                    f"Cloud rejected credentials ({detail})"
+                    f"Cloud rejected credentials ({probe.detail})"
+                )
+            if probe.status == "rate_limited":
+                raise _TionRateLimitedError(
+                    f"Rate limited by cloud ({probe.detail})",
+                    retry_after=probe.retry_after,
                 )
             raise _TionNetworkError(
-                f"Failed to fetch data from Tion cloud ({detail})"
+                f"Failed to fetch data from Tion cloud ({probe.detail})"
             )
 
         result: dict[str, dict[str, Any]] = {}
@@ -361,9 +470,6 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             try:
                 _load_device(device)
 
-                # guid is required for keying — skip the whole device if
-                # it's missing. All other fields are read via _safe_attr
-                # so a missing attribute becomes None instead of raising.
                 guid = _safe_attr(device, "guid")
                 if not guid:
                     _LOGGER.warning(
@@ -385,7 +491,10 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                         zone_guid = _safe_attr(zone, "guid")
                     except Exception as err:  # noqa: BLE001
                         _LOGGER.debug(
-                            "Zone load failed for %s: %s", guid, err
+                            "Zone load failed for %s: %s",
+                            guid,
+                            err,
+                            exc_info=True,
                         )
 
                 name = _safe_attr(device, "name")
@@ -466,6 +575,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     "Failed to load breezer %s: %s",
                     _safe_attr(device, "guid", "<unknown>"),
                     err,
+                    exc_info=True,
                 )
                 continue
 
@@ -520,6 +630,7 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     "Failed to load MagicAir %s: %s",
                     _safe_attr(device, "guid", "<unknown>"),
                     err,
+                    exc_info=True,
                 )
                 continue
 
@@ -531,7 +642,6 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             len(magicairs),
         )
 
-        # Drop cached state for devices that disappeared since last poll.
         self._cleanup_stale(result)
 
         return result

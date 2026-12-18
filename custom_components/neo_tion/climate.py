@@ -139,7 +139,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     # --- Temperature -----------------------------------------------------
     @property
     def min_temp(self) -> float:
-        # `is not None` (not `or`) — cloud may legitimately report 0.
         value = self._data.get("t_min")
         return float(value) if value is not None else 10.0
 
@@ -155,10 +154,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
 
     @property
     def native_current_temperature(self) -> float | None:
-        # Exhaust temperature (`t_out`) is the air actually delivered
-        # into the room — this is what the user "feels" as current
-        # climate temperature. `t_in` (intake) is exposed separately
-        # as `sensor.<prefix>_temperature_in`.
         value = self._data.get("t_out")
         return float(value) if value is not None else None
 
@@ -272,13 +267,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         mode: str | None = None,
         target_co2: int | None = None,
     ) -> None:
-        """Apply zone settings. Missing fields fall back to last poll.
-
-        Verification is done by **state**, not by `send()` return value.
-        Both zone fields (mode, target_co2) are always sent and always
-        verified — unlike breezer speed in auto mode, zone fields are
-        fully user-controlled and the cloud is expected to honour them.
-        """
+        """Apply zone settings. Missing fields fall back to last poll."""
         raw_params = {"mode": mode, "target_co2": target_co2}
 
         data = self._data
@@ -314,9 +303,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         )
 
         for attempt in (1, 2):
-            # Lock only around the cloud I/O — release before refresh,
-            # otherwise _async_update_data (which takes the same lock)
-            # would deadlock.
             async with self.coordinator.lock:
                 ok = await self.hass.async_add_executor_job(
                     self._apply_zone_sync, want_mode, want_co2
@@ -376,18 +362,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         speed_min_set: int | None = None,
         speed_max_set: int | None = None,
     ) -> None:
-        """Apply breezer settings.
-
-        Only fields **explicitly passed** are setattr'd on the device and
-        verified after refresh. Fields the user did not touch retain their
-        current state and are NOT checked — in auto mode the cloud
-        legitimately recalculates `speed` from CO₂, and a mismatch there
-        is not a failure of this service call.
-
-        Turning off via explicit `speed=0` also zeros `speed_min_set` and
-        `speed_max_set` **unless** they were passed explicitly in the
-        same call.
-        """
+        """Apply breezer settings."""
         raw_params = {
             "speed": speed,
             "t_set": t_set,
@@ -404,7 +379,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             if speed_max_set is None:
                 speed_max_set = 0
 
-        # Build partial `changes` — only fields user asked to modify.
         changes: dict[str, Any] = {}
         if speed is not None:
             changes["speed"] = speed
@@ -451,7 +425,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         )
 
         for attempt in (1, 2):
-            # See async_apply_set_zone for lock-vs-refresh ordering.
             async with self.coordinator.lock:
                 ok = await self.hass.async_add_executor_job(
                     self._apply_changes_sync, gate_changed, changes
@@ -491,7 +464,7 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         )
 
     async def async_apply_force_refresh(self) -> None:
-        """Re-poll the cloud. Updates target, its zone, and all siblings."""
+        """Re-poll the cloud."""
         _LOGGER.debug(
             "CLOUD REQUEST: force_refresh for %s "
             "(target + zone + sibling devices)",
@@ -524,7 +497,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         return True
 
     def _breezer_state_matches(self, changes: dict[str, Any]) -> bool:
-        """Check only the fields the user actually asked to change."""
         data = self._data
         for key, want in changes.items():
             cur = data.get(key)
@@ -551,21 +523,47 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             )
             return False
 
+        # Before-state for diagnostic: what the object held BEFORE mutation.
+        try:
+            before_zone = {
+                "mode": getattr(zone, "mode", "<missing>"),
+                "target_co2": getattr(zone, "target_co2", "<missing>"),
+            }
+        except Exception as err:  # noqa: BLE001
+            before_zone = {"<read error>": str(err)}
+
         try:
             _LOGGER.debug(
-                "CLOUD REQUEST: zone.send(mode=%s, target_co2=%s) for %s",
+                "CLOUD REQUEST: zone.send(mode=%s, target_co2=%s) for %s "
+                "(zone before=%s)",
                 mode,
                 target_co2,
                 self._guid,
+                before_zone,
             )
             zone.mode = mode
             if target_co2 is not None:
                 zone.target_co2 = int(target_co2)
             ok = bool(zone.send())
+
+            # Post-send state: proves what the object held at send() time.
+            # `tion` builds the HTTP payload from these attributes, so if
+            # post_send['target_co2'] == 21 while cloud returns 22 → cloud
+            # normalized. If post_send shows 22 → `tion` rewrote it.
+            try:
+                post_zone = {
+                    "mode": getattr(zone, "mode", "<missing>"),
+                    "target_co2": getattr(zone, "target_co2", "<missing>"),
+                }
+            except Exception as err:  # noqa: BLE001
+                post_zone = {"<read error>": str(err)}
+
             _LOGGER.debug(
-                "CLOUD RESPONSE: zone.send() for %s -> %s",
+                "CLOUD RESPONSE: zone.send() for %s -> %s "
+                "(zone post-send=%s)",
                 self._guid,
                 ok,
+                post_zone,
             )
             return ok
         except Exception as err:  # noqa: BLE001
@@ -575,9 +573,6 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
     async def _apply_changes(
         self, *, require_manual_zone: bool = False, **changes: Any
     ) -> None:
-        """Low-level path for standard climate commands (fan_mode,
-        swing_mode, set_temperature, turn_on/off). No verification
-        or retry — those are handled by the entity service handlers."""
         async with self.coordinator.lock:
             ok = await self.hass.async_add_executor_job(
                 self._apply_changes_sync, require_manual_zone, changes
@@ -631,6 +626,13 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
                     )
                     return False
 
+        # Before-state for the fields we're about to mutate.
+        before_state: dict[str, Any] = {}
+        for key in changes:
+            if key == "is_on":
+                continue
+            before_state[key] = getattr(device, key, "<missing>")
+
         applied: dict[str, Any] = {}
         for key, value in changes.items():
             if key == "is_on":
@@ -653,19 +655,34 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
                 return False
 
         _LOGGER.debug(
-            "CLOUD REQUEST: breezer.send() for %s with changes=%s",
+            "CLOUD REQUEST: breezer.send() for %s with changes=%s "
+            "(before=%s)",
             self._guid,
             applied,
+            before_state,
         )
         try:
             ok = bool(device.send())
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("Device send raised for %s: %s", self._guid, err)
             return False
+
+        # Post-send state: proves what the object held at send() time.
+        # If post_send['t_set'] == 21 while the cloud returns 22 → cloud
+        # normalized/rejected our value. If post_send shows 22 → `tion`
+        # rewrote our setattr internally.
+        try:
+            post_state = {
+                k: getattr(device, k, "<missing>") for k in applied.keys()
+            }
+        except Exception as err:  # noqa: BLE001
+            post_state = {"<read error>": str(err)}
+
         _LOGGER.debug(
-            "CLOUD RESPONSE: breezer.send() for %s -> %s",
+            "CLOUD RESPONSE: breezer.send() for %s -> %s (post-send=%s)",
             self._guid,
             ok,
+            post_state,
         )
 
         if ok and "speed" in changes:

@@ -61,11 +61,7 @@ def _classify_request_error(
 
 
 def _create_tion_api(email: str, password: str) -> TionApi:
-    """Create TionApi tolerating minor signature drift between versions.
-
-    Per Phase 0: the constructor is silent on auth/network failures and
-    sets `api.authorization = None` in both cases. The caller must probe.
-    """
+    """Create TionApi tolerating minor signature drift between versions."""
     kwargs = dict(auth_fname=None, min_update_interval_sec=10)
 
     try:
@@ -88,10 +84,7 @@ def _create_tion_api(email: str, password: str) -> TionApi:
 
 
 def _load_device(device) -> None:
-    """Call `device.load(force=False)` with signature fallback.
-
-    Handles older `tion` versions whose `load()` does not accept `force`.
-    """
+    """Call `device.load(force=False)` with signature fallback."""
     try:
         device.load(force=False)
     except TypeError:
@@ -109,13 +102,7 @@ def _load_zone(zone) -> None:
 def remove_entities_for_guids(
     hass: HomeAssistant, entry: ConfigEntry, guids: set[str]
 ) -> None:
-    """Remove all entities registered for the given device guids.
-
-    Called from platform listeners when a device disappears from the
-    account. `entity_registry.async_remove` removes the entity from the
-    registry and from its platform; unique_id prefix is used to match
-    entities (guid appears in unique_id per entity-naming convention).
-    """
+    """Remove all entities registered for the given device guids."""
     if not guids:
         return
     from homeassistant.helpers import entity_registry as er  # local import
@@ -154,6 +141,8 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._api: TionApi | None = None
         self._devices: dict[str, Breezer | MagicAir] = {}
         self._last_nonzero_speed: dict[str, int] = {}
+        self._last_nonzero_speed_min: dict[str, int] = {}
+        self._last_nonzero_speed_max: dict[str, int] = {}
         self.last_error: str | None = None
         self._lock = asyncio.Lock()
 
@@ -177,12 +166,35 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     def get_device(self, guid: str) -> Breezer | MagicAir | None:
         return self._devices.get(guid)
 
-    def record_last_nonzero_speed(self, guid: str, speed: int) -> None:
-        if speed > 0:
+    def record_last_nonzero(
+        self,
+        guid: str,
+        *,
+        speed: int | None = None,
+        speed_min_set: int | None = None,
+        speed_max_set: int | None = None,
+    ) -> None:
+        """Remember last non-zero values for later `turn_on` restore.
+
+        Only positive values are remembered — zero means "explicitly
+        cleared" (e.g. by `turn_off`) and must not overwrite a previous
+        non-zero value.
+        """
+        if speed is not None and speed > 0:
             self._last_nonzero_speed[guid] = speed
+        if speed_min_set is not None and speed_min_set > 0:
+            self._last_nonzero_speed_min[guid] = speed_min_set
+        if speed_max_set is not None and speed_max_set > 0:
+            self._last_nonzero_speed_max[guid] = speed_max_set
 
     def get_last_nonzero_speed(self, guid: str) -> int:
         return self._last_nonzero_speed.get(guid, 3)
+
+    def get_last_nonzero_speed_min(self, guid: str) -> int | None:
+        return self._last_nonzero_speed_min.get(guid)
+
+    def get_last_nonzero_speed_max(self, guid: str) -> int | None:
+        return self._last_nonzero_speed_max.get(guid)
 
     # --- Update cycle ---------------------------------------------------
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
@@ -200,11 +212,6 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     "Cloud poll timed out after %.1fs",
                     CLOUD_IO_TIMEOUT,
                 )
-                # Note: the executor job is NOT cancellable; it will
-                # finish in the background. The lock is released via
-                # `async with` exit, so a new poll can start. `tion`
-                # itself uses wait_for_task(5s) for send(), so a truly
-                # hung thread should resolve shortly after.
                 self._register_failure_and_maybe_reauth(err)
                 raise UpdateFailed("Cloud I/O timeout") from err
             except _TionAuthError as err:
@@ -287,8 +294,6 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
 
         if not ok:
-            # Per Phase 0: `get_data() == False` on BOTH auth and network
-            # failure. Probe cloud reachability to classify.
             is_auth, detail = probe_cloud_auth()
             _LOGGER.warning(
                 "Cloud get_data failed; probe=%s detail=%r",
@@ -318,9 +323,6 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             if not isinstance(device, Breezer):
                 continue
 
-            # Per-device try/except: one bad device must not stop the
-            # whole poll. Log warning (visible at default level) so the
-            # offending device is identifiable.
             try:
                 _load_device(device)
 
@@ -343,8 +345,12 @@ class NeoTionCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                         )
 
                 speed = device.speed or 0
-                if speed > 0:
-                    self._last_nonzero_speed[guid] = speed
+                self.record_last_nonzero(
+                    guid,
+                    speed=speed,
+                    speed_min_set=device.speed_min_set,
+                    speed_max_set=device.speed_max_set,
+                )
 
                 _LOGGER.debug(
                     "BREEZER %r (%s): "

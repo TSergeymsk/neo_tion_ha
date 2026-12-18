@@ -87,7 +87,7 @@
     },
     "force_refresh": {
       "name": "Force refresh",
-      "description": "Re-poll the cloud for the target breezer, its zone, and sibling devices."
+      "description": "Re-poll the Tion cloud for all devices in this MagicAir account (full refresh, not targeted)."
     }
   }
 }

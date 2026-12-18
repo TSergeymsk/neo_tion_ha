@@ -65,15 +65,11 @@ async def async_setup_entry(
 ) -> None:
     coordinator: NeoTionCoordinator = entry.runtime_data
 
-    # Initial snapshot — adding entities now.
     known_guids = _breezer_guids(coordinator)
     async_add_entities(
         NeoTionClimate(coordinator, guid) for guid in known_guids
     )
 
-    # Dynamic add/remove listener — handles new devices appearing in the
-    # account (without reload) and disappearing devices (removed from
-    # entity registry so they don't linger as unavailable).
     def _handle_device_set_change() -> None:
         nonlocal known_guids
         current = _breezer_guids(coordinator)
@@ -102,7 +98,6 @@ async def async_setup_entry(
         coordinator.async_add_listener(_handle_device_set_change)
     )
 
-    # Entity services (per platform).
     platform = async_get_current_platform()
 
     platform.async_register_entity_service(
@@ -212,6 +207,9 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
 
     @property
     def hvac_action(self) -> HVACAction | None:
+        # `hvac_action` reflects heater state only — the breezer does not
+        # publish whether the target temperature has been reached, so we
+        # cannot distinguish "heating" from "idle". Documented limitation.
         if not self._data.get("is_on"):
             return HVACAction.OFF
         return (
@@ -261,17 +259,48 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp is None:
             return
-        await self._apply_changes(t_set=int(temp))
+        try:
+            temp_int = int(temp)
+        except (TypeError, ValueError):
+            _LOGGER.warning(
+                "set_temperature: non-numeric %r for %s",
+                temp,
+                self._guid,
+            )
+            return
+        min_t = self.min_temp
+        max_t = self.max_temp
+        if not min_t <= temp_int <= max_t:
+            _LOGGER.warning(
+                "set_temperature: %s outside %.0f..%.0f for %s — ignoring",
+                temp_int,
+                min_t,
+                max_t,
+                self._guid,
+            )
+            return
+        await self._apply_changes(t_set=temp_int)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         try:
             speed = int(fan_mode)
         except (TypeError, ValueError):
+            _LOGGER.warning(
+                "set_fan_mode: non-numeric %r for %s",
+                fan_mode,
+                self._guid,
+            )
             return
         limit = _int_or_none(self._data.get("speed_limit"))
         if limit is None:
             limit = 6
         if not 0 <= speed <= limit:
+            _LOGGER.warning(
+                "set_fan_mode: speed %s outside 0..%s for %s — ignoring",
+                speed,
+                limit,
+                self._guid,
+            )
             return
         await self._apply_changes(speed=speed)
 
@@ -291,14 +320,35 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             await self.async_turn_on()
 
     async def async_turn_on(self) -> None:
+        """Turn the device on, restoring previous non-zero min/max.
+
+        `turn_off` zeroes speed + min + max (so cloud's auto algorithm
+        cannot restart the fan). `turn_on` restores all three from the
+        last known non-zero values — otherwise auto-mode would stay
+        disabled (max=0) after OFF→ON.
+        """
         limit = _int_or_none(self._data.get("speed_limit"))
         if limit is None:
             limit = 6
         speed = min(self.coordinator.get_last_nonzero_speed(self._guid), limit)
-        await self._apply_changes(speed=speed)
+        changes: dict[str, Any] = {"speed": speed}
+
+        last_min = self.coordinator.get_last_nonzero_speed_min(self._guid)
+        last_max = self.coordinator.get_last_nonzero_speed_max(self._guid)
+        if last_min is not None:
+            changes["speed_min_set"] = last_min
+        if last_max is not None:
+            changes["speed_max_set"] = last_max
+
+        await self._apply_changes(**changes)
 
     async def async_turn_off(self) -> None:
-        """Turn the device off completely."""
+        """Turn the device off completely.
+
+        Sends speed=0 plus min/max=0 — the cloud's auto algorithm must
+        not restart the fan when CO2 exceeds the target. `turn_on`
+        restores the previous min/max from `_last_nonzero_*`.
+        """
         await self._apply_changes(
             speed=0,
             speed_min_set=0,
@@ -476,11 +526,15 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             )
             return
 
-        gate_changed = (
-            "gate" in changes and changes["gate"] != data.get("gate")
-        )
-
         for attempt in (1, 2):
+            # Recompute gate_changed from fresh data every attempt —
+            # previous attempt's refresh may have changed the cloud-side
+            # gate value.
+            gate_changed = (
+                "gate" in changes
+                and changes["gate"] != self._data.get("gate")
+            )
+
             ok = False
             try:
                 async with self.coordinator.lock:
@@ -534,10 +588,10 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
         )
 
     async def async_apply_force_refresh(self) -> None:
-        """Re-poll the cloud."""
+        """Re-poll the cloud (full account, not targeted)."""
         _LOGGER.debug(
             "CLOUD REQUEST: force_refresh for %s "
-            "(target + zone + sibling devices)",
+            "(full account refresh, not targeted)",
             self._guid,
         )
         await self.coordinator.async_refresh()
@@ -761,8 +815,11 @@ class NeoTionClimate(CoordinatorEntity[NeoTionCoordinator], ClimateEntity):
             post_state,
         )
 
-        if ok and "speed" in changes:
-            self.coordinator.record_last_nonzero_speed(
-                self._guid, changes["speed"]
+        if ok:
+            self.coordinator.record_last_nonzero(
+                self._guid,
+                speed=changes.get("speed"),
+                speed_min_set=changes.get("speed_min_set"),
+                speed_max_set=changes.get("speed_max_set"),
             )
         return ok

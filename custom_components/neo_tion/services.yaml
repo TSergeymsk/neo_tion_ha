@@ -102,8 +102,10 @@ set_breezer:
 force_refresh:
   name: Force refresh
   description: >-
-    Re-poll the Tion cloud for the target breezer, its attached zone,
-    and every device assigned to that zone.
+    Re-poll the Tion cloud for all devices in this MagicAir account
+    (target breezer, its zone, and all sibling devices in the same
+    config entry). The underlying cloud API does not support partial
+    refresh — a targeted refresh still returns the whole account.
   target:
     entity:
       integration: neo_tion

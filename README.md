@@ -1,4 +1,3 @@
-```markdown
 # Neo Tion
 
 Custom Home Assistant integration for **Tion breezers** and **MagicAir** air quality sensors, controlled through the Tion (MagicAir) cloud API.
